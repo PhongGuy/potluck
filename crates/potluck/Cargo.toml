@@ -31,7 +31,6 @@ clap.workspace = true
 dbento-rules.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
-globset.workspace = true
 http-body.workspace = true
 ipnet.workspace = true
 jiff.workspace = true

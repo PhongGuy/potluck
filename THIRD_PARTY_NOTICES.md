@@ -115,8 +115,6 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2018-2019 The RustCrypto Project Developers
 - `block-buffer` 0.12.1: MIT OR Apache-2.0
   - Copyright (c) 2018-2025 The RustCrypto Project Developers
-- `bstr` 1.13.1: MIT OR Apache-2.0
-  - Copyright (c) 2018-2019 Andrew Gallant
 - `bytes` 1.12.1: MIT
   - Copyright (c) 2018 Carl Lerche
 - `cfg-if` 1.0.5: MIT OR Apache-2.0
@@ -235,8 +233,6 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
 - `getrandom` 0.4.3: MIT OR Apache-2.0
   - Copyright (c) 2014 The Rust Project Developers
   - Copyright (c) 2018-2026 The rust-random Project Developers
-- `globset` 0.4.21: Unlicense OR MIT
-  - Copyright (c) 2015 Andrew Gallant
 - `group` 0.14.0: MIT/Apache-2.0
   - Copyrights in the "group" library are retained by their contributors. No
 - `hashbrown` 0.17.1: MIT OR Apache-2.0

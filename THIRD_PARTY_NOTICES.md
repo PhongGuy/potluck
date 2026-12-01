@@ -62,7 +62,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) Individual contributors
 - `anstyle` 1.0.14: MIT OR Apache-2.0
   - Copyright (c) Individual contributors
-- `anyhow` 1.0.104: MIT OR Apache-2.0
+- `anyhow` 1.0.105: MIT OR Apache-2.0
   - Authors: David Tolnay <dtolnay@gmail.com>
 - `apinata-format` 0.1.0 (https://github.com/PhongGuy/apinata?tag=apinata-rules-v0.1.0#29c85938): MIT OR Apache-2.0
   - Copyright (c) 2026 The Apinata authors
@@ -72,7 +72,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2021-2026 The RustCrypto Project Developers
 - `arraydeque` 0.5.1: MIT/Apache-2.0
   - Copyright (c) 2018 Andy Lok <andylokandy@hotmail.com>
-- `async-compression` 0.4.52: MIT OR Apache-2.0
+- `async-compression` 0.4.54: MIT OR Apache-2.0
   - Copyright (c) 2018 the rustasync developers
 - `atomic-waker` 1.1.2: Apache-2.0 OR MIT
   - Copyright (c) 2016 Alex Crichton
@@ -121,20 +121,20 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2014 Alex Crichton
 - `chrono` 0.4.45: MIT OR Apache-2.0
   - Copyright (c) 2014, Kang Seonghoon.
-- `clap_builder` 4.6.7: MIT OR Apache-2.0
+- `clap_builder` 4.6.10: MIT OR Apache-2.0
   - Copyright (c) Individual contributors
   - Copyright Individual contributors
 - `clap_lex` 1.1.1: MIT OR Apache-2.0
   - Copyright (c) Individual contributors
   - Copyright Individual contributors
-- `clap` 4.6.7: MIT OR Apache-2.0
+- `clap` 4.6.10: MIT OR Apache-2.0
   - Copyright (c) Individual contributors
   - Copyright Individual contributors
 - `cmov` 0.5.4: Apache-2.0 OR MIT
   - Copyright (c) 2022-2026 The RustCrypto Project Developers
 - `colorchoice` 1.0.5: MIT OR Apache-2.0
   - Copyright (c) Individual contributors
-- `compression-codecs` 0.4.47: MIT OR Apache-2.0
+- `compression-codecs` 0.4.49: MIT OR Apache-2.0
   - Copyright (c) 2018 the rustasync developers
 - `compression-core` 0.4.34: MIT OR Apache-2.0
   - Copyright (c) 2018 the rustasync developers
@@ -295,9 +295,9 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2015
 - `itoa` 1.0.19: MIT OR Apache-2.0
   - Authors: David Tolnay <dtolnay@gmail.com>
-- `jiff-core` 0.1.7: Unlicense OR MIT
+- `jiff-core` 1.0.1: Unlicense OR MIT
   - Copyright (c) 2015 Andrew Gallant
-- `jiff` 0.2.45: Unlicense OR MIT
+- `jiff` 1.0.2: Unlicense OR MIT
   - Copyright (c) 2015 Andrew Gallant
 - `lazy_static` 1.5.1: MIT OR Apache-2.0
   - Authors: Marvin Löbel <loebel.marvin@gmail.com>
@@ -419,11 +419,11 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2014 The Rust Project Developers
   - Copyright 2018 Developers of the Rand project
   - Copyrights in the Rand project are retained by their contributors. No
-- `regex-automata` 0.4.18: MIT OR Apache-2.0
+- `regex-automata` 0.4.19: MIT OR Apache-2.0
   - Copyright (c) 2014 The Rust Project Developers
-- `regex-syntax` 0.8.11: MIT OR Apache-2.0
+- `regex-syntax` 0.8.12: MIT OR Apache-2.0
   - Copyright (c) 2014 The Rust Project Developers
-- `regex` 1.13.1: MIT OR Apache-2.0
+- `regex` 1.13.2: MIT OR Apache-2.0
   - Copyright (c) 2014 The Rust Project Developers
 - `reqwest` 0.13.5: MIT OR Apache-2.0
   - Copyright (c) 2016-2026 Sean McArthur
@@ -433,7 +433,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright 2018-2022 RustCrypto Developers
 - `rsa` 0.9.10: MIT OR Apache-2.0
   - Authors: RustCrypto Developers, dignifiedquire <dignifiedquire@gmail.com>
-- `rusqlite` 0.42.0: MIT
+- `rusqlite` 0.43.0: MIT
   - Copyright (c) 2014 The rusqlite developers
 - `rustix` 1.1.6: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
   - Copyrights in the `rustix` project are retained by their contributors.

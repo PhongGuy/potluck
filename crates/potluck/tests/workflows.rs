@@ -29,12 +29,40 @@ fn workflows() -> Vec<(PathBuf, String)> {
 fn ci_declares_its_jobs() {
     let text = fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
     let names: Vec<String> = jobs(&text).into_iter().map(|(n, _)| n).collect();
-    assert_eq!(
-        names,
-        ["gate", "rules", "advisories", "zizmor", "container"]
+    assert_eq!(names, ["gate", "rules", "zizmor", "container"]);
+    let (_, container) = &jobs(&text)[3];
+    assert!(container.contains("runs-on: ubuntu-26.04\n"), "{container}");
+    assert!(
+        container.contains("scripts/container-smoke.sh"),
+        "{container}"
     );
-    // The advisories job runs a checksum-pinned cargo-deny against the lockfile.
-    let (_, advisories) = &jobs(&text)[2];
+}
+
+#[test]
+fn advisories_run_on_dependency_changes_and_daily() {
+    let text = fs::read_to_string(repo_root().join(".github/workflows/advisories.yml")).unwrap();
+    let triggers = &text[text.find("\non:\n").expect("an on: block")
+        ..text.find("\npermissions:").expect("a permissions: block")];
+    // Push and PR runs only fire on a dependency change, so an advisory published upstream never
+    // turns an unrelated PR red; the daily run catches it while the repo is quiet.
+    let paths = "    paths:\n      - \"**/Cargo.toml\"\n      - \"**/Cargo.lock\"\n      - deny.toml\n      - .github/workflows/advisories.yml\n";
+    for needle in [
+        "  push:\n    branches: [main]\n",
+        "  pull_request:\n",
+        "  schedule:\n    - cron: ",
+        "  workflow_dispatch:\n",
+    ] {
+        assert!(triggers.contains(needle), "{needle} in {triggers}");
+    }
+    assert_eq!(
+        triggers.matches(paths).count(),
+        2,
+        "push and PR both filtered: {triggers}"
+    );
+    let names: Vec<String> = jobs(&text).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["advisories"]);
+    // The job runs a checksum-pinned cargo-deny against the lockfile.
+    let (_, advisories) = &jobs(&text)[0];
     for needle in [
         "CARGO_DENY_VERSION: 0.20.2",
         "sha256sum -c",
@@ -46,12 +74,6 @@ fn ci_declares_its_jobs() {
     assert!(
         deny.contains("RUSTSEC-2023-0071") && deny.contains("reason"),
         "{deny}"
-    );
-    let (_, container) = &jobs(&text)[4];
-    assert!(container.contains("runs-on: ubuntu-26.04\n"), "{container}");
-    assert!(
-        container.contains("scripts/container-smoke.sh"),
-        "{container}"
     );
 }
 

@@ -85,10 +85,13 @@ scripts/check-public-api.sh target/doc/potluck.json
 - `gate`: `cargo fmt --check`, clippy with `-Dwarnings`, `cargo test --workspace --locked` and the public API check.
 - `rules`: `scripts/rules-crates.sh test Cargo.lock`, as above.
 - `zizmor`: audits the workflows.
-- `container`: builds the image and runs the smoke test under podman. It informs and does not block.
-- `advisories`: `cargo deny check advisories` against `Cargo.lock` with `deny.toml`; accepted advisories are listed there with their reason. It informs and does not block. Run it locally with `cargo deny --locked check advisories` after `cargo install cargo-deny --locked --version 0.20.2`.
+- `container`: builds the image and runs the smoke test under podman.
 
 [`.github/workflows/attribution.yml`](.github/workflows/attribution.yml) checks every pull request's title, body and commit messages, and fails one that credits an AI agent.
+
+A pull request needs `gate`, `rules`, `zizmor`, `container` and `attribution` to pass before it can merge.
+
+[`.github/workflows/advisories.yml`](.github/workflows/advisories.yml) runs `cargo deny check advisories` against `Cargo.lock` with `deny.toml`, where accepted advisories are listed with their reason. It runs daily, and on a pull request or push only when `Cargo.toml`, `Cargo.lock`, `deny.toml` or the workflow changes. It informs and does not block. Run it locally with `cargo deny --locked check advisories` after `cargo install cargo-deny --locked --version 0.20.2`.
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) builds and publishes the image from a `v*` tag.
 

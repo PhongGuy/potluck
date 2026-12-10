@@ -385,7 +385,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2013-2025 The rust-url developers
 - `phc` 0.6.1: Apache-2.0 OR MIT
   - Copyright (c) 2021-2026 The RustCrypto Project Developers
-- `pin-project-lite` 0.2.17: Apache-2.0 OR MIT
+- `pin-project-lite` 0.2.19: Apache-2.0 OR MIT
   - No copyright line or authors published; see https://github.com/taiki-e/pin-project-lite
 - `pkcs1` 0.7.5: Apache-2.0 OR MIT
   - Copyright (c) 2021-2023 The RustCrypto Project Developers
@@ -462,9 +462,9 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Authors: David Tolnay <dtolnay@gmail.com>
 - `serde-value` 0.7.0: MIT
   - Copyright (c) 2016 arcnmx
-- `serde_core` 1.0.229: MIT OR Apache-2.0
+- `serde_core` 1.0.230: MIT OR Apache-2.0
   - Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
-- `serde_json` 1.0.154: MIT OR Apache-2.0
+- `serde_json` 1.0.157: MIT OR Apache-2.0
   - No copyright line or authors published; see https://github.com/serde-rs/json
 - `serde_path_to_error` 0.1.20: MIT OR Apache-2.0
   - Authors: David Tolnay <dtolnay@gmail.com>
@@ -475,7 +475,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright Individual contributors
 - `serde_with` 3.25.0: MIT OR Apache-2.0
   - Copyright (c) 2015
-- `serde` 1.0.229: MIT OR Apache-2.0
+- `serde` 1.0.230: MIT OR Apache-2.0
   - Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 - `sha2` 0.10.9: MIT OR Apache-2.0
   - Copyright (c) 2006-2009 Graydon Hoare

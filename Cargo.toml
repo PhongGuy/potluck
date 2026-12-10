@@ -33,8 +33,8 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["json", "
 rusqlite = { version = "=0.43.0", features = ["bundled", "backup"] }
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "process", "fs"] }
 semver = "=1.0.28"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 sha2 = "=0.11.1"
 subtle = "=2.6.1"
 tar = { version = "=0.4.46", default-features = false }

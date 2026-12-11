@@ -10,20 +10,42 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0002_grant_subjects.sql"),
     include_str!("migrations/0003_audit.sql"),
     include_str!("migrations/0004_oidc_links.sql"),
+    include_str!("migrations/0005_kind_shape.sql"),
 ];
 
 /// Applies the migrations past `PRAGMA user_version` in one transaction and sets
-/// `user_version` to `migrations.len()`. A database already past that version is refused.
+/// `user_version` to `migrations.len()`. A database already past that version is refused, and
+/// so is a step that leaves a dangling foreign key.
 pub(crate) fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<u32, DbError> {
     let found = user_version(conn)?;
     let supported = u32::try_from(migrations.len()).map_err(|e| DbError::Sqlite(e.to_string()))?;
     if found > supported {
         return Err(DbError::SchemaTooNew { found, supported });
     }
-    // One transaction: a failing step leaves both the tables and user_version as they were.
+    // A table rebuild drops a referenced table, which with foreign keys on would cascade-delete
+    // its children. The pragma only changes outside a transaction, so it is switched off around
+    // the whole run and restored on every path; `foreign_key_check` stands in before commit.
+    let enforced: bool = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let result = apply(conn, &migrations[found as usize..], supported);
+    conn.pragma_update(None, "foreign_keys", enforced)?;
+    result
+}
+
+/// Runs `steps` and sets `user_version` to `supported` in one transaction, which a failing
+/// step or a dangling foreign key rolls back whole.
+fn apply(conn: &mut Connection, steps: &[&str], supported: u32) -> Result<u32, DbError> {
     let tx = conn.transaction()?;
-    for sql in &migrations[found as usize..] {
+    for sql in steps {
         tx.execute_batch(sql)?;
+    }
+    let dangling: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+        r.get(0)
+    })?;
+    if dangling > 0 {
+        return Err(DbError::Sqlite(format!(
+            "migration left {dangling} dangling foreign key reference(s)"
+        )));
     }
     tx.pragma_update(None, "user_version", supported)?;
     tx.commit()?;
@@ -95,7 +117,7 @@ mod tests {
                 err,
                 DbError::SchemaTooNew {
                     found: 99,
-                    supported: 4
+                    supported: 5
                 }
             ),
             "got {err:?}"
@@ -107,8 +129,8 @@ mod tests {
         let mut c = conn();
         assert_eq!(
             migrate_with(&mut c, MIGRATIONS).unwrap(),
-            4,
-            "schema version 4 applies cleanly"
+            5,
+            "schema version 5 applies cleanly"
         );
     }
 
@@ -126,7 +148,7 @@ mod tests {
                  (1, 'user', 7, 'admin'), (1, 'team', 7, 'admin');",
         )
         .unwrap();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 4);
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 5);
         let mut stmt = c
             .prepare("SELECT subject_kind, subject_id FROM grants ORDER BY 1, 2")
             .unwrap();
@@ -145,7 +167,7 @@ mod tests {
     #[test]
     fn version_3_adds_the_audit_table_with_its_actor_check() {
         let mut c = conn();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 4);
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 5);
         c.execute(
             "INSERT INTO audit (at, action, actor_kind) VALUES ('2026-01-01T00:00:00Z', 'x.y', 'system')",
             [],
@@ -181,7 +203,7 @@ mod tests {
     fn version_4_applies_over_a_version_3_database() {
         let mut c = conn();
         migrate_with(&mut c, &MIGRATIONS[..3]).unwrap();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 4);
+        assert_eq!(migrate_with(&mut c, &MIGRATIONS[..4]).unwrap(), 4);
         let tables: i64 = c
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'oidc_links'",
@@ -190,5 +212,112 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 1);
+    }
+
+    /// An in-memory connection set up as `Db::open` sets up its file, foreign keys on.
+    fn conn_with_foreign_keys() -> rusqlite::Connection {
+        let c = conn();
+        c.pragma_update(None, "foreign_keys", true).unwrap();
+        c
+    }
+
+    fn count(c: &rusqlite::Connection, sql: &str) -> i64 {
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn foreign_keys(c: &rusqlite::Connection) -> i64 {
+        c.pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn version_5_rebuilds_workspaces_without_losing_a_row() {
+        let mut c = conn_with_foreign_keys();
+        migrate_with(&mut c, &MIGRATIONS[..4]).unwrap();
+        c.execute_batch(
+            "INSERT INTO users (id, username, display_name, created_at) VALUES (1, 'bob', 'Bob', 'x');
+             INSERT INTO teams (id, slug, name) VALUES (1, 'core', 'Core');
+             INSERT INTO workspaces (id, team_id, slug, name, kind, default_branch, import_pending, created_at)
+                 VALUES (3, 1, 'api', 'API', 'apinata', 'main', 0, 'x'),
+                        (8, 1, 'db', 'DB', 'dbento', 'trunk', 1, 'y');
+             INSERT INTO grants (workspace_id, subject_kind, subject_id, role) VALUES
+                 (3, 'user', 1, 'read'), (8, 'team', 1, 'admin');
+             INSERT INTO overrides (id, workspace_id, for_user_id, reason, armed_by, armed_at)
+                 VALUES (1, 8, 1, 'import', 'root', 'x');
+             INSERT INTO audit (at, action, actor_kind, workspace) VALUES ('x', 'workspace.create', 'system', 'core/db');",
+        )
+        .unwrap();
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 5);
+        assert_eq!(foreign_keys(&c), 1, "foreign keys are back on");
+        assert_eq!(
+            count(
+                &c,
+                "SELECT count(*) FROM workspaces WHERE (id, slug, kind, default_branch, import_pending) IN (VALUES (3, 'api', 'apinata', 'main', 0), (8, 'db', 'dbento', 'trunk', 1))"
+            ),
+            2,
+            "every workspace keeps its id and columns"
+        );
+        assert_eq!(count(&c, "SELECT count(*) FROM grants"), 2);
+        assert_eq!(count(&c, "SELECT count(*) FROM overrides"), 1);
+        assert_eq!(count(&c, "SELECT count(*) FROM audit"), 1);
+        let ok: String = c
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+        // The foreign keys still name workspaces: a dangling grant is refused, a delete cascades.
+        assert!(c
+            .execute("INSERT INTO grants (workspace_id, subject_kind, subject_id, role) VALUES (99, 'user', 1, 'read')", [])
+            .is_err());
+        c.execute("DELETE FROM workspaces WHERE id = 8", [])
+            .unwrap();
+        assert_eq!(count(&c, "SELECT count(*) FROM grants"), 1);
+        assert_eq!(count(&c, "SELECT count(*) FROM overrides"), 0);
+        // UNIQUE (team_id, slug) holds, and the kind is checked by shape only.
+        let insert = |slug: &str, kind: &str| {
+            c.execute(
+                "INSERT INTO workspaces (team_id, slug, name, kind, default_branch, created_at) VALUES (1, ?1, 'N', ?2, 'main', 'x')",
+                [slug, kind],
+            )
+        };
+        assert!(insert("api", "apinata").is_err(), "slug is unique per team");
+        insert("boards", "placemat").unwrap();
+        insert("kebab", "some-kind_2").unwrap();
+        for bad in ["", "Bad Kind", "UPPER", "dots.not", &"a".repeat(65)] {
+            assert!(insert("x", bad).is_err(), "{bad:?} is refused");
+        }
+    }
+
+    #[test]
+    fn foreign_keys_are_back_on_after_a_failed_migration() {
+        let mut c = conn_with_foreign_keys();
+        migrate_with(
+            &mut c,
+            &["CREATE TABLE a (x INTEGER)", "CREATE TABLE a (x INTEGER)"],
+        )
+        .unwrap_err();
+        assert_eq!(foreign_keys(&c), 1);
+    }
+
+    #[test]
+    fn a_migration_that_leaves_a_dangling_reference_is_rolled_back() {
+        let mut c = conn_with_foreign_keys();
+        let err = migrate_with(
+            &mut c,
+            &["CREATE TABLE p (id INTEGER PRIMARY KEY);
+               CREATE TABLE c (p INTEGER REFERENCES p(id));
+               INSERT INTO c VALUES (5);"],
+        )
+        .unwrap_err();
+        assert!(matches!(err, DbError::Sqlite(_)), "got {err:?}");
+        assert_eq!(user_version(&c).unwrap(), 0, "user_version is untouched");
+        assert_eq!(
+            count(
+                &c,
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('p', 'c')"
+            ),
+            0,
+            "the step was rolled back"
+        );
+        assert_eq!(foreign_keys(&c), 1);
     }
 }

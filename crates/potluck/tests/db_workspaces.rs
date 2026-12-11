@@ -96,23 +96,27 @@ async fn workspaces_are_created_found_listed_and_deleted() {
 }
 
 #[tokio::test]
-async fn the_schema_refuses_an_unknown_kind_and_an_unknown_team() {
+async fn the_schema_refuses_a_malformed_kind_and_an_unknown_team() {
     let (_dir, db) = migrated_db().await;
     let core = db
         .create_team(&slug("core"), "Core", &AuditCtx::system())
         .await
         .unwrap();
-    let err = db
-        .create_workspace(
-            NewWorkspace::new(core.id(), &slug("x"), "X", "unknown", "main"),
-            &AuditCtx::system(),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, DbError::Sqlite(_)),
-        "the CHECK constraint holds: {err:?}"
-    );
+    // The registry decides which kinds exist; the schema refuses only a kind no rules crate
+    // could name.
+    for bad in ["", "Not A Kind"] {
+        let err = db
+            .create_workspace(
+                NewWorkspace::new(core.id(), &slug("x"), "X", bad, "main"),
+                &AuditCtx::system(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::Sqlite(_)),
+            "the CHECK constraint holds for {bad:?}: {err:?}"
+        );
+    }
     let err = db
         .create_workspace(
             NewWorkspace::new(999, &slug("x"), "X", "apinata", "main"),
@@ -125,6 +129,28 @@ async fn the_schema_refuses_an_unknown_kind_and_an_unknown_team() {
         "the foreign key holds: {err:?}"
     );
     assert!(db.list_workspaces().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_schema_accepts_every_registered_kind() {
+    let (_dir, db) = migrated_db().await;
+    let core = db
+        .create_team(&slug("core"), "Core", &AuditCtx::system())
+        .await
+        .unwrap();
+    for kind in potluck::kinds::all() {
+        let name = kind.kind();
+        db.create_workspace(
+            NewWorkspace::new(core.id(), &slug(name), name, name, "main"),
+            &AuditCtx::system(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("kind {name}: {e:?}"));
+    }
+    assert_eq!(
+        db.list_workspaces().await.unwrap().len(),
+        potluck::kinds::all().len()
+    );
 }
 
 #[tokio::test]

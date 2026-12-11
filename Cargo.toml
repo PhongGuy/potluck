@@ -5,7 +5,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/PhongGuy/potluck"
 
@@ -26,6 +26,7 @@ jiff = { version = "=1.0.2", default-features = false, features = ["std"] }
 minisign = "=0.10.0"
 minisign-verify = "=0.3.0"
 openidconnect = { version = "=4.1.0", default-features = false }
+placemat-rules = { git = "https://github.com/PhongGuy/placemat", tag = "placemat-rules-v0.1.0", version = "0.1" }
 prometheus-client = { version = "=0.26.0", default-features = false }
 potluck-kind = { path = "crates/potluck-kind" }
 regex = "=1.13.2"

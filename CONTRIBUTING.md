@@ -6,7 +6,7 @@ Potluck is open source, and changes from anyone are welcome. [Sending a change](
 
 ## Requirements
 
-- Rust 1.99 or newer (the `rust-version` in [`Cargo.toml`](Cargo.toml)).
+- Rust 1.100 or newer (the `rust-version` in [`Cargo.toml`](Cargo.toml)).
 - git, on your `PATH`. The server runs it to serve every workspace, and the tests run it too.
 - jq, for [`scripts/third-party-crates.sh`](scripts/third-party-crates.sh) and [`scripts/check-public-api.sh`](scripts/check-public-api.sh).
 - podman or docker, only to build the image.
@@ -39,7 +39,7 @@ With docker, `docker build` takes the same arguments plus `-f Containerfile`. [`
 
 - [`crates/potluck`](crates/potluck): the server, its admin CLI and the pre-receive hook, all in one `potluck` binary.
 - [`crates/potluck-kind`](crates/potluck-kind): the rule-set contract between Potluck and the apps. Each app's rules crate implements it.
-- `apinata-rules` and `dbento-rules`: each app's rules for its kind. They live in the app's own repository, and the workspace `Cargo.toml` pins each one by a git tag.
+- `apinata-rules`, `dbento-rules` and `placemat-rules`: each app's rules for its kind. They live in the app's own repository, and the workspace `Cargo.toml` pins each one by a git tag.
 - [`deploy`](deploy) and [`compose.yaml`](compose.yaml): the Quadlet unit and the Compose file the README uses.
 - [`scripts`](scripts): the CI helpers, the release script and the notices generator.
 

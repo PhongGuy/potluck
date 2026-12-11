@@ -1948,6 +1948,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "placemat-rules"
+version = "0.1.0"
+source = "git+https://github.com/PhongGuy/placemat?tag=placemat-rules-v0.1.0#30e3239f8c5b56a781d96cab8d61687497d8c60c"
+dependencies = [
+ "potluck-kind",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1991,6 +1999,7 @@ dependencies = [
  "minisign",
  "minisign-verify",
  "openidconnect",
+ "placemat-rules",
  "potluck-kind",
  "prometheus-client",
  "regex",

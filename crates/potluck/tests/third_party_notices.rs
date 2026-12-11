@@ -556,6 +556,7 @@ fn the_committed_crate_list_is_current() {
         "- `yaml_serde` ",
         "- `dbento-rules` 0.1.1 (https://github.com/PhongGuy/dbento?tag=dbento-rules-v0.1.1#",
         "- `dbento-workspace` 0.2.0 (https://github.com/PhongGuy/dbento?tag=dbento-rules-v0.1.1#",
+        "- `placemat-rules` 0.1.0 (https://github.com/PhongGuy/placemat?tag=placemat-rules-v0.1.0#",
         "- `toml` ",
         "- `winnow` ",
     ] {

@@ -36,6 +36,7 @@ ipnet.workspace = true
 jiff.workspace = true
 minisign-verify.workspace = true
 openidconnect.workspace = true
+placemat-rules.workspace = true
 potluck-kind.workspace = true
 prometheus-client.workspace = true
 regex.workspace = true

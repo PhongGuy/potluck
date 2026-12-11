@@ -20,9 +20,9 @@ fn every_rule_set_targets_this_abi() {
 }
 
 #[test]
-fn apinata_and_dbento_are_the_kinds_and_state_their_contracts() {
+fn apinata_dbento_and_placemat_are_the_kinds_and_state_their_contracts() {
     let kinds: Vec<&str> = all().iter().map(|k| k.kind()).collect();
-    assert_eq!(kinds, ["apinata", "dbento"]);
+    assert_eq!(kinds, ["apinata", "dbento", "placemat"]);
     assert_eq!(
         (apinata().formats(), apinata().format_file()),
         (&["1.0.0"] as &[&str], "opencollection.yml")
@@ -31,6 +31,21 @@ fn apinata_and_dbento_are_the_kinds_and_state_their_contracts() {
     assert_eq!(
         (dbento.formats(), dbento.format_file()),
         (&["1"] as &[&str], "dbento.toml")
+    );
+    let placemat = by_name("placemat").expect("placemat is registered");
+    assert_eq!(
+        (placemat.formats(), placemat.format_file()),
+        (&["1"] as &[&str], "placemat.kdl")
+    );
+}
+
+#[test]
+fn the_placemat_seed_is_the_workspace_marker() {
+    let seed = by_name("placemat").expect("placemat is registered").seed();
+    let files: Vec<(&str, &[u8])> = seed.iter().map(|f| (f.path(), f.bytes())).collect();
+    assert_eq!(
+        files,
+        [("placemat.kdl", &b"placemat-workspace version=1\n"[..])]
     );
 }
 

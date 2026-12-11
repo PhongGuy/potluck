@@ -34,13 +34,13 @@ fn table_names(path: &std::path::Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_fresh_database_migrates_to_version_4_and_stays_there() {
+async fn a_fresh_database_migrates_to_version_5_and_stays_there() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&dir.path().join("server.db")).unwrap();
     assert_eq!(db.schema_version().await.unwrap(), 0, "fresh file");
-    assert_eq!(db.migrate().await.unwrap(), 4);
-    assert_eq!(db.migrate().await.unwrap(), 4, "a second run is a no-op");
-    assert_eq!(db.schema_version().await.unwrap(), 4);
+    assert_eq!(db.migrate().await.unwrap(), 5);
+    assert_eq!(db.migrate().await.unwrap(), 5, "a second run is a no-op");
+    assert_eq!(db.schema_version().await.unwrap(), 5);
     db.close();
 }
 
@@ -82,7 +82,7 @@ async fn a_database_from_a_newer_potluck_is_refused() {
             err,
             DbError::SchemaTooNew {
                 found: 99,
-                supported: 4
+                supported: 5
             }
         ),
         "got {err:?}"
@@ -118,10 +118,10 @@ async fn the_schema_enforces_roles_kinds_and_digest_uniqueness() {
     let bad_role = c.execute("INSERT INTO grants VALUES (1, 'user', 1, 'owner')", []);
     assert!(bad_role.is_err(), "roles are read, write or admin");
     let bad_kind = c.execute(
-        "INSERT INTO workspaces (team_id, slug, name, kind, default_branch, created_at) VALUES (1, 'x', 'X', 'other', 'main', 'now')",
+        "INSERT INTO workspaces (team_id, slug, name, kind, default_branch, created_at) VALUES (1, 'x', 'X', 'Other Kind', 'main', 'now')",
         [],
     );
-    assert!(bad_kind.is_err(), "kinds are apinata or dbento");
+    assert!(bad_kind.is_err(), "a kind is 1 to 64 of [a-z0-9_-]");
     c.execute("INSERT INTO grants VALUES (1, 'user', 1, 'write')", [])
         .unwrap();
 }

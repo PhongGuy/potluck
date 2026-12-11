@@ -118,10 +118,10 @@ async fn the_schema_enforces_roles_kinds_and_digest_uniqueness() {
     let bad_role = c.execute("INSERT INTO grants VALUES (1, 'user', 1, 'owner')", []);
     assert!(bad_role.is_err(), "roles are read, write or admin");
     let bad_kind = c.execute(
-        "INSERT INTO workspaces (team_id, slug, name, kind, default_branch, created_at) VALUES (1, 'x', 'X', 'other', 'main', 'now')",
+        "INSERT INTO workspaces (team_id, slug, name, kind, default_branch, created_at) VALUES (1, 'x', 'X', 'Other Kind', 'main', 'now')",
         [],
     );
-    assert!(bad_kind.is_err(), "kinds are apinata or dbento");
+    assert!(bad_kind.is_err(), "a kind is 1 to 64 of [a-z0-9_-]");
     c.execute("INSERT INTO grants VALUES (1, 'user', 1, 'write')", [])
         .unwrap();
 }

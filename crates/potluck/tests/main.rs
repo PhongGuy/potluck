@@ -77,6 +77,7 @@ mod oidc_store;
 mod overrides;
 mod panic_hook;
 mod password;
+mod placemat_golden;
 mod public_api;
 mod push_bookkeeping;
 mod push_refs;

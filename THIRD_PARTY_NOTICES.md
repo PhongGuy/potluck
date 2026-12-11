@@ -393,6 +393,8 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2020-2023 The RustCrypto Project Developers
 - `pkcs8` 0.11.0: Apache-2.0 OR MIT
   - Copyright (c) 2020-2026 The RustCrypto Project Developers
+- `placemat-rules` 0.1.0 (https://github.com/PhongGuy/placemat?tag=placemat-rules-v0.1.0#30e3239f): MIT OR Apache-2.0
+  - Copyright (c) 2026 The Placemat authors
 - `potential_utf` 0.1.6: Unicode-3.0
   - Copyright © 2020-2024 Unicode, Inc.
 - `ppv-lite86` 0.2.21: MIT OR Apache-2.0

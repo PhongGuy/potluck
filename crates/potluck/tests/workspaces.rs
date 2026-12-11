@@ -279,3 +279,25 @@ async fn a_dbento_workspace_is_created_with_the_dbento_seed() {
         "Seed dbento workspace\n"
     );
 }
+
+#[tokio::test]
+async fn a_placemat_workspace_is_created_with_the_placemat_seed() {
+    let app = test_app().await;
+    let root = api_admin(&app.db).await;
+    api_team(&app.url(""), &root, "core").await;
+    let body =
+        json!({"slug": "boards", "name": "Boards", "kind": "placemat", "default_branch": "main"});
+    let (status, created) = create(&app, &root, "core", body).await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["kind"], "placemat", "{created}");
+    let data = app._dir.path();
+    let repo = repo_path(data, "core", "boards");
+    assert_eq!(
+        in_repo(data, &repo, &["ls-tree", "--name-only", "refs/heads/main"]),
+        "placemat.kdl\n"
+    );
+    assert_eq!(
+        in_repo(data, &repo, &["show", "refs/heads/main:placemat.kdl"]),
+        "placemat-workspace version=1\n"
+    );
+}

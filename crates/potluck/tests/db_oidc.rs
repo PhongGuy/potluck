@@ -9,9 +9,9 @@ use crate::common::{create_user, migrated_db};
 const ISS: &str = "https://idp.example.com/realms/acme";
 
 #[tokio::test]
-async fn the_schema_is_at_version_four() {
+async fn the_schema_is_at_version_five() {
     let (_dir, db) = migrated_db().await;
-    assert_eq!(db.schema_version().await.unwrap(), 4);
+    assert_eq!(db.schema_version().await.unwrap(), 5);
 }
 
 #[tokio::test]

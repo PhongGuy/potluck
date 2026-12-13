@@ -343,6 +343,7 @@ fn a_relaxed_read_only_flag_is_refused_for_every_role_but_admin() {
 
 #[test]
 fn a_relaxed_red_colour_is_refused_whether_own_or_from_a_folder() {
+    // Red implies the write prompt, so leaving red with it unwritten relaxes both.
     let own = read_only_with("color = \"red\"\n", "color = \"orange\"\n");
     let (_s, _, _, out) = push_onto(READ_ONLY, &[("dbento.toml", &own)], Some("write"));
     assert_eq!(out.status.code(), Some(1));
@@ -351,6 +352,8 @@ fn a_relaxed_red_colour_is_refused_whether_own_or_from_a_folder() {
         concat!(
             "potluck-reject safety_relaxation refs/heads/main dbento.toml relax_color\n",
             "potluck-reject-detail connections.prod.color\n",
+            "potluck-reject safety_relaxation refs/heads/main dbento.toml relax_confirm_writes\n",
+            "potluck-reject-detail connections.prod.confirm_writes\n",
         )
     );
     let text = std::str::from_utf8(FOLDERS).unwrap();
@@ -371,6 +374,8 @@ fn a_relaxed_red_colour_is_refused_whether_own_or_from_a_folder() {
         concat!(
             "potluck-reject safety_relaxation refs/heads/main dbento.toml relax_color\n",
             "potluck-reject-detail connections.us-main.color\n",
+            "potluck-reject safety_relaxation refs/heads/main dbento.toml relax_confirm_writes\n",
+            "potluck-reject-detail connections.us-main.confirm_writes\n",
         )
     );
 }
@@ -379,7 +384,7 @@ fn a_relaxed_red_colour_is_refused_whether_own_or_from_a_folder() {
 fn two_relaxations_in_one_file_print_both_each_with_its_detail() {
     let both = read_only_with(
         "read_only = true\ncolor = \"red\"\n",
-        "read_only = false\ncolor = \"orange\"\n",
+        "read_only = false\ncolor = \"orange\"\nconfirm_writes = true\n",
     );
     let (_s, _, _, out) = push_onto(READ_ONLY, &[("dbento.toml", &both)], Some("write"));
     assert_eq!(out.status.code(), Some(1));
@@ -440,7 +445,7 @@ fn an_admin_relaxation_is_accepted_then_logged_by_the_recheck() {
 fn an_admin_push_relaxing_two_rules_is_accepted_and_logs_both() {
     let both = read_only_with(
         "read_only = true\ncolor = \"red\"\n",
-        "read_only = false\ncolor = \"orange\"\n",
+        "read_only = false\ncolor = \"orange\"\nconfirm_writes = true\n",
     );
     let (s, old, new, out) = push_onto(READ_ONLY, &[("dbento.toml", &both)], Some("admin"));
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -467,4 +472,45 @@ fn an_admin_push_relaxing_two_rules_is_accepted_and_logs_both() {
         })
         .collect();
     assert_eq!(logged, ["relax_read_only", "relax_color"], "{text}");
+}
+
+// The dev connection is not production, so its prompt is on only when written.
+fn dev_with_prompt(prompt: bool) -> Vec<u8> {
+    let text = std::str::from_utf8(READ_ONLY).unwrap();
+    let from = "path = \"dev.db\"\n";
+    assert!(text.contains(from), "the read-only fixture lacks {from:?}");
+    text.replacen(from, &format!("{from}confirm_writes = {prompt}\n"), 1)
+        .into_bytes()
+}
+
+#[test]
+fn a_dropped_write_prompt_is_refused_for_every_role_but_admin() {
+    let base = dev_with_prompt(true);
+    let relaxed = dev_with_prompt(false);
+    for role in [None, Some("read"), Some("write")] {
+        let (_s, _, _, out) = push_onto(&base, &[("dbento.toml", &relaxed)], role);
+        assert_eq!(out.status.code(), Some(1), "{role:?}");
+        assert_eq!(
+            stderr(&out),
+            concat!(
+                "potluck-reject safety_relaxation refs/heads/main dbento.toml relax_confirm_writes\n",
+                "potluck-reject-detail connections.dev.confirm_writes\n",
+            ),
+            "{role:?}"
+        );
+    }
+    let (_s, _, _, out) = push_onto(&base, &[("dbento.toml", &relaxed)], Some("admin"));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn turning_the_write_prompt_on_is_not_a_relaxation() {
+    let (_s, _, _, out) = push_onto(
+        READ_ONLY,
+        &[("dbento.toml", &dev_with_prompt(true))],
+        Some("write"),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
 }

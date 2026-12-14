@@ -162,9 +162,9 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
   - Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
   - Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
-- `dbento-rules` 0.1.1 (https://github.com/PhongGuy/dbento?tag=dbento-rules-v0.1.1#356cb932): MIT OR Apache-2.0
+- `dbento-rules` 0.1.3 (https://github.com/PhongGuy/dbento?tag=dbento-rules-v0.1.3#461d98e6): MIT OR Apache-2.0
   - No copyright line, authors or repository published
-- `dbento-workspace` 0.2.0 (https://github.com/PhongGuy/dbento?tag=dbento-rules-v0.1.1#356cb932): MIT OR Apache-2.0
+- `dbento-workspace` 0.4.0 (https://github.com/PhongGuy/dbento?tag=dbento-rules-v0.1.3#461d98e6): MIT OR Apache-2.0
   - No copyright line, authors or repository published
 - `der` 0.7.10: Apache-2.0 OR MIT
   - Copyright (c) 2020-2023 The RustCrypto Project Developers

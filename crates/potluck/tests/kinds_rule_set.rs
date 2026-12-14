@@ -57,7 +57,7 @@ fn the_dbento_seed_is_what_dbento_init_writes() {
         files,
         [(
             "dbento.toml",
-            &b"# Dbento workspace. Commit this file; passwords never go here.\ndbento = 1\n\n# [connections.local]\n# engine = \"sqlite\"\n# path = \"data/app.db\"\n# read_only = true\n#\n# [connections.prod]\n# engine = \"postgres\"\n# host = \"db.example.com\"\n# database = \"app\"\n# user = \"app\"\n# secret = { env = \"PROD_DB_PASSWORD\" }\n# color = \"red\"\n"[..]
+            &b"# Dbento workspace. Commit this file; passwords never go here.\ndbento = 1\n\n# [connections.local]\n# engine = \"sqlite\"\n# path = \"data/app.db\"\n# read_only = true\n#\n# [connections.prod]\n# engine = \"postgres\"\n# host = \"db.example.com\"\n# database = \"app\"\n# user = \"app\"\n# secret = { env = \"DBENTO_SECRET_PROD\" }\n# color = \"red\"\n"[..]
         )]
     );
 }

@@ -179,7 +179,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Authors: David Tolnay <dtolnay@gmail.com>
 - `dyn-clone` 1.0.20: MIT OR Apache-2.0
   - Authors: David Tolnay <dtolnay@gmail.com>
-- `ecdsa` 0.17.0: Apache-2.0 OR MIT
+- `ecdsa` 0.17.1: Apache-2.0 OR MIT
   - Copyright (c) 2018-2026 RustCrypto Developers
   - Copyright 2018-2022 RustCrypto Developers
 - `ed25519-dalek` 3.0.0: BSD-3-Clause

@@ -203,7 +203,7 @@ impl UpdateSource {
         UpdateSource::new(GITHUB_BASE, TrustedKeys::parse(EMBEDDED_KEYS)?)
     }
 
-    /// Replaces the connect timeout and the whole-request timeout (defaults 10 s and 30 s).
+    /// Replaces the connect timeout and the limit on a whole check (defaults 10 s and 30 s).
     #[must_use]
     pub fn with_timeouts(self, connect: Duration, total: Duration) -> UpdateSource {
         UpdateSource {

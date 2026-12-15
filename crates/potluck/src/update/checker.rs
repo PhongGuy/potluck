@@ -50,6 +50,7 @@ impl UpdateStatus {
 
 /// Checks a source for releases newer than the running version. Clones share one state.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct UpdateChecker {
     inner: Arc<Inner>,
 }

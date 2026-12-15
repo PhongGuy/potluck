@@ -62,6 +62,17 @@ async fn json_prints_the_link() {
     assert_eq!(v["subject"], "sub-ada");
 }
 
+// The subject is whatever the provider issued, so it prints with terminal controls escaped.
+#[tokio::test]
+async fn a_linked_subject_cannot_steer_the_terminal() {
+    let app = OidcApp::start(false, Timings::default()).await;
+    create_user(&app.db, "ada", "pw-123456", false).await;
+    let subject = "sub\u{1b}[2J\u{202e}ada";
+    let (result, out) = admin(app.dir.path(), &["user", "link-oidc", "ada", subject], "").await;
+    result.unwrap();
+    assert_eq!(out, "linked ada to sub\\u{1b}[2J\\u{202e}ada\n");
+}
+
 #[tokio::test]
 async fn the_cli_link_and_unlink_are_audited_as_system() {
     let app = OidcApp::start(false, Timings::default()).await;

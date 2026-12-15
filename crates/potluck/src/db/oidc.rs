@@ -178,7 +178,8 @@ impl Db {
     /// Creates `user` (no password, not admin), links it to (`issuer`, `subject`) and writes
     /// `user.create` (`{server_admin: false}`) and `user.oidc_link` (`{subject}`) with the new
     /// user as actor, all in one transaction. `Conflict` when the username or the subject is
-    /// taken; nothing is written then.
+    /// taken; nothing is written then. A subject already linked to a user of that name returns
+    /// that user and writes nothing.
     pub async fn create_jit_user(
         &self,
         user: NewUser,
@@ -192,6 +193,20 @@ impl Db {
         // user insert; any refusal drops `tx` and with it the user, the link and both rows.
         self.call(move |conn| {
             let tx = conn.transaction()?;
+            // Another sign-in of this identity got here first: hand back the account it made.
+            let sql = format!(
+                "SELECT {} FROM oidc_links l JOIN users u ON u.id = l.user_id \
+                 WHERE l.issuer = ?1 AND l.subject = ?2 AND u.username = ?3",
+                prefixed("u", USER_COLUMNS)
+            );
+            let existing = tx
+                .query_row(&sql, params![issuer, subject, user.username()], |r| {
+                    user_at(r, 0)
+                })
+                .optional()?;
+            if let Some(existing) = existing {
+                return Ok(existing);
+            }
             let created = insert_user(&tx, &user)?;
             let (id, name) = (created.id(), created.username());
             insert_link(&tx, &issuer, &subject, id)?;

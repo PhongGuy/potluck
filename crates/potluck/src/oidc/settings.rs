@@ -15,6 +15,7 @@ const MAX_SECRET_BYTES: u64 = 4096;
 
 /// The OIDC client secret; its `Debug` never shows the value.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ClientSecret(String);
 
 impl ClientSecret {

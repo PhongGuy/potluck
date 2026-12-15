@@ -453,14 +453,14 @@ fn assert_failed(err: &ScanError, sub: &str, what: &str) {
 fn a_later_failing_git_call_still_refuses_with_its_own_reason() {
     let s = Scratch::new();
     s.write("README", b"seed\n");
-    s.commit("seed");
+    let seed = s.commit("seed");
     s.publish("main");
     s.write("p.t", b"p\n");
     s.write("format.t", b"1\n");
     let tip = s.stage_commit("p");
     let tree = s.work_git(&["rev-parse", "HEAD^{tree}"]);
     let tree_tag = s.tag("treetag", &tree);
-    let tag = s.tag("annotated", &tip);
+    let tag = s.tag("annotated", &seed);
     s.stage("refs/tags/treetag");
     s.stage("refs/tags/annotated");
     let main = [created(&tip, "refs/heads/main")];
@@ -474,14 +474,57 @@ fn a_later_failing_git_call_still_refuses_with_its_own_reason() {
     let err = scan(&plain, &[created(&tree_tag, "refs/tags/treetag")], &ls_tree).unwrap_err();
     assert_failed(&err, "ls-tree", "tree tag");
 
-    // Reading objects fails after every peel has succeeded: a new blob, the kind's format
-    // file, an annotated tag's message.
+    // Reading objects fails after every peel has succeeded: a new blob, and the message of
+    // a tag on a published commit, the tag object being the push's only new object.
     let batch = failing_batch_git(&s);
     let err = scan(&plain, &main, &batch).unwrap_err();
     assert_failed(&err, "cat-file", "new blob");
-    let kind = HookEnv::new(Some("test"), false, None);
-    let err = scan_with(&kind, Some(&rules(Act::Relax)), &main, &batch).unwrap_err();
-    assert_failed(&err, "cat-file", "format file");
     let err = scan(&plain, &[created(&tag, "refs/tags/annotated")], &batch).unwrap_err();
     assert_failed(&err, "cat-file", "annotated tag");
+}
+
+/// A git that saves each `cat-file` call's stdin and exits 2 when it holds `needle` (and,
+/// with `mode` set, only for that mode); every other call reaches the isolated git unchanged.
+fn failing_git_on_input(s: &Scratch, name: &str, mode: Option<&str>, needle: &str) -> Git {
+    let iso = s.isolated_git();
+    let dir = s.dir.path().display();
+    let mode = mode.map_or(String::new(), |m| format!(" && [ \"$2\" = {m} ]"));
+    let script = s.script(
+        name,
+        &format!(
+            "if [ \"$1\" = cat-file ]; then\n  in='{dir}/{name}-in-'$$\n  cat >\"$in\"\n  if grep -qF '{needle}' \"$in\"{mode}; then echo broken >&2; exit 2; fi\n  exec '{iso}' \"$@\" <\"$in\"\nfi\nexec '{iso}' \"$@\"\n",
+            iso = iso.display()
+        ),
+    );
+    Git::new(script, Some(s.bare.clone()))
+}
+
+#[test]
+fn a_failing_format_file_lookup_or_read_still_refuses() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    s.write("format.t", b"1\n");
+    s.commit("seed");
+    s.publish("main");
+    let format_blob = s.blob("HEAD", "format.t");
+    s.branch("feat");
+    s.write("README", b"seed\nmore\n");
+    let tip = s.commit("readme only");
+    s.stage("feat");
+    // A created ref is judged on its format file even when the push leaves that file as is.
+    let feat = [created(&tip, "refs/heads/feat")];
+    let kind = HookEnv::new(Some("test"), false, None);
+    let relax = rules(Act::Relax);
+    assert_rows(
+        &scan_with(&kind, Some(&relax), &feat, &git_for(&s)).unwrap(),
+        &[],
+        "clean",
+    );
+
+    let lookup = failing_git_on_input(&s, "fail-lookup", None, ":format.t");
+    let err = scan_with(&kind, Some(&relax), &feat, &lookup).unwrap_err();
+    assert_failed(&err, "cat-file", "format lookup");
+    let read = failing_git_on_input(&s, "fail-read", Some("--batch"), &format_blob);
+    let err = scan_with(&kind, Some(&relax), &feat, &read).unwrap_err();
+    assert_failed(&err, "cat-file", "format read");
 }

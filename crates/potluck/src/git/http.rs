@@ -17,8 +17,7 @@ use crate::api::AppState;
 use crate::api::credential::credential_from_headers;
 use crate::api::error::{ApiError, ApiResult};
 use crate::git::access::{Access, PushContext};
-use crate::git::engine::PushObserver;
-use crate::git::push::RefMove;
+use crate::git::engine::{Moves, PushObserver};
 use crate::git::report::HookReport;
 use crate::git::{GitError, Service};
 use crate::metrics::PushOutcome;
@@ -135,7 +134,10 @@ async fn rpc(
 fn observer(state: &AppState, ctx: PushContext, repo: PathBuf, role: Role) -> PushObserver {
     let state = state.clone();
     let tasks = state.git().tasks().clone();
-    Box::new(move |moves: Vec<RefMove>, report: HookReport| {
+    Box::new(move |moves: Moves, report: HookReport| {
+        let Moves::Known(moves) = moves else {
+            return;
+        };
         // A refused push counts once plus once per rule; a push with no report and no moves
         // (nothing changed, or the report was lost) counts as neither.
         let metrics = state.metrics();

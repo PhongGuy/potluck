@@ -646,6 +646,8 @@ impl Git {
         input: Option<Vec<u8>>,
     ) -> Result<Running, GitCmdError> {
         let mut cmd = Command::new(&self.binary);
+        // A replace ref would have git hand back another object than the one named.
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
         if let Some(dir) = &self.git_dir {
             cmd.env("GIT_DIR", dir);
         }

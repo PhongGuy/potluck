@@ -509,7 +509,8 @@ impl GitEngine {
             cmd.env("PATH", path);
         }
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1");
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1");
         if v2 {
             cmd.env("GIT_PROTOCOL", "version=2");
         }

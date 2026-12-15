@@ -536,3 +536,43 @@ async fn a_stream_closes_when_its_token_expires_and_the_reconnect_is_401() {
         "the lasting stream still listens"
     );
 }
+
+// One account holds a bounded number of streams; the next is told to come back, and another
+// account is not affected.
+#[tokio::test]
+async fn a_user_over_the_stream_cap_is_told_to_retry_and_frees_a_slot_by_closing_one() {
+    let a = arena().await;
+    let url = events_url(&a, "api");
+    let mut held = Vec::new();
+    for n in 0..32 {
+        let reader = SseReader::open(&url, &a.bob).await;
+        held.push(reader.unwrap_or_else(|status| panic!("stream {n}: {status}")));
+    }
+    let over = crate::common::client()
+        .get(&url)
+        .bearer_auth(&a.bob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over.status().as_u16(), 429);
+    assert_eq!(over.headers()["retry-after"], "5");
+    let body: serde_json::Value = over.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "rate_limited");
+    SseReader::open(&url, &a.ann)
+        .await
+        .expect("another account has its own count");
+
+    drop(held.pop());
+    let reopened = async {
+        loop {
+            match SseReader::open(&url, &a.bob).await {
+                Ok(reader) => break reader,
+                Err(429) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(status) => panic!("unexpected {status}"),
+            }
+        }
+    };
+    timeout(T, reopened)
+        .await
+        .expect("a closed stream frees its slot");
+}

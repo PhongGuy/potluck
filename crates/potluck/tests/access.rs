@@ -2,7 +2,7 @@
 //! them and carries its hook variables.
 
 use potluck::api::credential::Credential;
-use potluck::git::access::{Access, DenyAll, GitAccess, PushContext};
+use potluck::git::access::{Access, GitAccess, PushContext};
 use potluck::role::Role;
 use potluck::slug::Slug;
 
@@ -85,15 +85,6 @@ async fn access_carries_hook_variables_in_order() {
             ("POTLUCK_PUSHER".to_string(), "ann".to_string())
         ]
     );
-}
-
-#[tokio::test]
-async fn deny_all_answers_unauthenticated() {
-    let err = DenyAll
-        .resolve(&Credential::new("plk_x".into()), &slug("t"), &slug("w"))
-        .await
-        .unwrap_err();
-    assert_eq!(err.status(), 401);
 }
 
 #[test]

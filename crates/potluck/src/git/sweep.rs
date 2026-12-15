@@ -45,14 +45,31 @@ struct Entry {
 #[derive(Debug)]
 pub(crate) struct Writer {
     entry: Arc<Entry>,
-    guard: OwnedRwLockReadGuard<()>,
+    /// Taken by `leave`; still there in `drop` only when the writer was abandoned.
+    guard: Option<OwnedRwLockReadGuard<()>>,
+}
+
+impl Drop for Writer {
+    // A request dropped before its reaper took over never calls `leave`, so the sweep a killed
+    // push deferred is run from here, on the runtime the request was on.
+    fn drop(&mut self) {
+        let Some(guard) = self.guard.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let entry = Arc::clone(&self.entry);
+            runtime.spawn(async move {
+                leave(entry, guard, false).await;
+            });
+        }
+    }
 }
 
 impl Writers {
     /// Waits only while a sweep of `repo` runs.
     pub(crate) async fn enter(&self, repo: &Path) -> Writer {
         let entry = self.entry(repo);
-        let guard = Arc::clone(&entry.gate).read_owned().await;
+        let guard = Some(Arc::clone(&entry.gate).read_owned().await);
         Writer { entry, guard }
     }
 
@@ -81,38 +98,44 @@ impl Writers {
 impl Writer {
     /// Leaves the repository; `killed` marks it dirty first. Sweeps when it is dirty and no
     /// other writer is inside, and returns whether this call swept.
-    pub(crate) async fn leave(self, killed: bool) -> bool {
-        let Writer { entry, guard } = self;
-        // Mark before releasing, so a clean writer leaving at the same moment sees the flag.
-        if killed {
-            entry.dirty.store(true, Ordering::SeqCst);
+    pub(crate) async fn leave(mut self, killed: bool) -> bool {
+        match self.guard.take() {
+            Some(guard) => leave(Arc::clone(&self.entry), guard, killed).await,
+            None => false,
         }
-        drop(guard);
-        if !entry.dirty.load(Ordering::SeqCst) {
-            return false;
-        }
-        // Failing to take the gate means another writer is inside and will sweep on its way out.
-        let Ok(sweeping) = Arc::clone(&entry.gate).try_write_owned() else {
-            return false;
-        };
-        if !entry.dirty.swap(false, Ordering::SeqCst) {
-            return false;
-        }
-        let held = Arc::clone(&entry);
-        // The blocking task owns the guard, so a dropped `leave` cannot open the gate early, and
-        // re-marks a deferred sweep before the gate opens, so the next writer out retries it.
-        let swept = tokio::task::spawn_blocking(move || {
-            let _sweeping = sweeping;
-            if (held.sweep)(&held.repo).deferred {
-                held.dirty.store(true, Ordering::SeqCst);
-            }
-        });
-        if let Err(err) = swept.await {
-            let _repo = tracing::warn_span!("sweep", repo = %entry.repo.display()).entered();
-            log_join_failure(&err, Level::WARN, "sweep task failed");
-        }
-        true
     }
+}
+
+async fn leave(entry: Arc<Entry>, guard: OwnedRwLockReadGuard<()>, killed: bool) -> bool {
+    // Mark before releasing, so a clean writer leaving at the same moment sees the flag.
+    if killed {
+        entry.dirty.store(true, Ordering::SeqCst);
+    }
+    drop(guard);
+    if !entry.dirty.load(Ordering::SeqCst) {
+        return false;
+    }
+    // Failing to take the gate means another writer is inside and will sweep on its way out.
+    let Ok(sweeping) = Arc::clone(&entry.gate).try_write_owned() else {
+        return false;
+    };
+    if !entry.dirty.swap(false, Ordering::SeqCst) {
+        return false;
+    }
+    let held = Arc::clone(&entry);
+    // The blocking task owns the guard, so a dropped `leave` cannot open the gate early, and
+    // re-marks a deferred sweep before the gate opens, so the next writer out retries it.
+    let swept = tokio::task::spawn_blocking(move || {
+        let _sweeping = sweeping;
+        if (held.sweep)(&held.repo).deferred {
+            held.dirty.store(true, Ordering::SeqCst);
+        }
+    });
+    if let Err(err) = swept.await {
+        let _repo = tracing::warn_span!("sweep", repo = %entry.repo.display()).entered();
+        log_join_failure(&err, Level::WARN, "sweep task failed");
+    }
+    true
 }
 
 /// What one `sweep` did: how many entries it removed, and whether it left ref locks to a live
@@ -414,6 +437,26 @@ mod tests {
         assert!(repo.join("refs/heads/main.lock").exists(), "deferred");
         assert!(live.leave(false).await, "the last one out sweeps");
         assert!(!repo.join("refs/heads/main.lock").exists());
+    }
+
+    // A request dropped between entering and spawning git never reaches `leave`; the sweep an
+    // earlier killed push deferred must still run.
+    #[tokio::test]
+    async fn a_writer_dropped_without_leaving_still_runs_a_deferred_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = locked_repo(dir.path());
+        let writers = Writers::default();
+        let abandoned = writers.enter(&repo).await;
+        writers.mark_dirty(std::slice::from_ref(&repo));
+        drop(abandoned);
+        let lock = repo.join("refs/heads/main.lock");
+        for _ in 0..100 {
+            if !lock.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the deferred sweep never ran");
     }
 
     #[tokio::test]

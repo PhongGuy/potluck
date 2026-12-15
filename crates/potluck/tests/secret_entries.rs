@@ -29,6 +29,19 @@ fn raw_paths(entries: &[Entry]) -> Vec<&[u8]> {
     v
 }
 
+// A replace ref swaps one object for another on read; the check must judge what was pushed.
+#[test]
+fn a_replace_ref_does_not_change_what_the_check_reads() {
+    let s = Scratch::new();
+    let h = staged_history(&s);
+    let git = git_for(&s);
+    let merge = [sha(&h.merge)];
+    let real = paths(&git.changed_entries(&merge).unwrap());
+    assert!(real.len() > 1, "the merge lists more than the root does");
+    s.bare_git(&["replace", &h.merge, &h.root]);
+    assert_eq!(paths(&git.changed_entries(&merge).unwrap()), real);
+}
+
 #[test]
 fn changed_entries_cover_merges_roots_and_spaces_and_skip_deletions() {
     let s = Scratch::new();

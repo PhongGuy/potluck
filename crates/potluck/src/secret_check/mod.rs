@@ -9,8 +9,8 @@ use std::process::ExitCode;
 use crate::kinds::RuleSet;
 use crate::secret_check::git::{Git, GitCmdError, RefUpdate};
 use crate::secret_check::scan::{
-    HookEnv, Rejection, ScanError, accepted_relaxations, default_branch_rewrites, foreign_refs,
-    report, scan, tag_rewrites,
+    HookEnv, Rejection, ScanError, accepted_relaxations, default_branch_missing,
+    default_branch_rewrites, foreign_refs, report, scan, tag_rewrites,
 };
 use crate::unicode::inert;
 
@@ -140,6 +140,44 @@ pub fn log_default_branch_rewrites(
                     "ref" = %inert(&ref_name),
                     rule = r.finding().rule(),
                     "default branch rewritten"
+                );
+            }
+            found
+        }
+        // The error text may carry git's output, so only the push is named.
+        Err(_) => {
+            tracing::warn!(
+                workspace_id,
+                pusher,
+                "could not re-check an accepted admin push"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Logs one info line `pushed while the default branch is missing` (`workspace_id`, `pusher`,
+/// `override_id`, `ref`) per update in an accepted push that `default_branch_missing` names,
+/// and returns those findings. A failed check logs one warn line naming only the push and
+/// returns none. Never panics.
+pub fn log_default_branch_missing(
+    workspace_id: i64,
+    pusher: &str,
+    override_id: Option<i64>,
+    default_branch: Option<&str>,
+    updates: &[RefUpdate],
+    git: &Git,
+) -> Vec<Rejection> {
+    match default_branch_missing(default_branch, updates, git) {
+        Ok(found) => {
+            for r in &found {
+                let ref_name = String::from_utf8_lossy(r.ref_name());
+                tracing::info!(
+                    workspace_id,
+                    pusher,
+                    override_id,
+                    "ref" = %inert(&ref_name),
+                    "pushed while the default branch is missing"
                 );
             }
             found

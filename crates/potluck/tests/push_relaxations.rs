@@ -211,6 +211,30 @@ async fn an_admin_tag_move_writes_a_tag_move_row() {
     );
 }
 
+// An unseeded workspace has no default branch until someone pushes it; the server refuses to
+// delete one that exists, so this is the way a push meets a missing default branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_push_that_leaves_the_default_branch_missing_writes_a_row() {
+    let a = arena().await;
+    let work = a.clone("work", &a.root);
+    let tip = a.head(&work, "HEAD");
+    api_workspace(&a.server.api(""), &a.root, "core", "blank", false).await;
+    let blank = a.server.git_url("core", "blank");
+    ok(a.git(
+        &work,
+        &a.root,
+        &["push", "-q", &blank, "HEAD:refs/heads/feature"],
+    ));
+    let rows = a.rows_before_sentinel().await;
+    let details: Vec<Value> = rows.iter().map(detail).collect();
+    assert_eq!(
+        details,
+        [
+            json!({"ref": "refs/heads/feature", "old": "0".repeat(40), "new": tip, "rule": "default_branch_missing", "override": null}),
+        ]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_writer_fast_forward_and_a_refused_force_push_write_no_row() {
     let a = arena().await;

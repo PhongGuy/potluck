@@ -375,6 +375,10 @@ impl GitEngine {
             if let Some(writer) = writer {
                 writer.leave(true).await;
             }
+            // git ran, so refs may have moved: the observer hears it as unknown, failing closed.
+            if let Some((on_push, _before)) = watch {
+                on_push(Moves::Unknown, HookReport::default());
+            }
             return Err(GitError::Spawn(std::io::Error::other("git has no stdout")));
         };
         let stderr = child.stderr.take();

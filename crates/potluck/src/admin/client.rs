@@ -8,9 +8,12 @@ use reqwest::header::CONTENT_TYPE;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-/// Longest body `send` and `get_once` accept; every admin answer is far smaller, and an endless
-/// stream must end in an error, not in memory.
+/// Longest answer `get_once` accepts; a health answer is far smaller, and an endless stream
+/// must end in an error, not in memory.
 pub(crate) const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+
+/// Longest body `send` accepts: room for the largest list the API returns, still bounded.
+pub(crate) const MAX_API_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The methods the admin API uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +67,7 @@ impl AdminClient {
 
     /// One request to `http://potluck{target}` over the socket; `json` is sent as the body with
     /// `Content-Type: application/json`. The body is read chunk by chunk and refused past
-    /// `MAX_RESPONSE_BYTES` with `InvalidData` "response longer than 64 KiB". Every status is
+    /// `MAX_API_RESPONSE_BYTES` with `InvalidData` "response longer than 8 MiB". Every status is
     /// `Ok`; only transport failures are `Err`.
     pub async fn send(
         &self,
@@ -86,8 +89,8 @@ impl AdminClient {
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
             body.extend_from_slice(&chunk);
-            if body.len() as u64 > MAX_RESPONSE_BYTES {
-                return Err(invalid("response longer than 64 KiB"));
+            if body.len() as u64 > MAX_API_RESPONSE_BYTES {
+                return Err(invalid("response longer than 8 MiB"));
             }
         }
         let text = String::from_utf8(body).map_err(|_| invalid("response is not UTF-8"))?;

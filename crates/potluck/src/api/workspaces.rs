@@ -55,8 +55,8 @@ pub(super) async fn create(
     let ApiJson(body) = body?;
     let slug = check_slug(&body.slug)?;
     let name = validate::name("name", &body.name)?.to_owned();
-    // The kind is checked before the claim: an unregistered kind would otherwise only surface
-    // from the schema CHECK on insert, as a 500.
+    // The registry is the only gate on which kinds exist: the schema checks a kind's shape, so
+    // an unregistered kind would otherwise be stored.
     let Some(kind) = kinds::by_name(&body.kind) else {
         return Err(
             ApiError::invalid_value("kind", "kind must be a supported workspace kind").into(),

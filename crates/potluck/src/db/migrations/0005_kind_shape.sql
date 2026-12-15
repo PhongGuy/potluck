@@ -8,7 +8,8 @@ CREATE TABLE workspaces_new (
     slug           TEXT    NOT NULL,
     name           TEXT    NOT NULL,
     kind           TEXT    NOT NULL
-        CHECK (length(kind) BETWEEN 1 AND 64 AND kind NOT GLOB '*[^a-z0-9_-]*'),
+        CHECK (length(kind) BETWEEN 1 AND 64 AND kind NOT GLOB '*[^a-z0-9_-]*'
+               AND instr(kind, char(0)) = 0),
     default_branch TEXT    NOT NULL,
     import_pending INTEGER NOT NULL DEFAULT 0 CHECK (import_pending IN (0, 1)),
     created_at     TEXT    NOT NULL,

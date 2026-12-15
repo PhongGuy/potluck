@@ -177,3 +177,46 @@ async fn a_rejected_token_name_counts_against_neither_limiter() {
     let (status, _, body) = post_session(&app, creds("bob", "pw-123456")).await;
     assert_eq!(status, 201, "a 422 counted against a login limiter: {body}");
 }
+
+// A refusal that skipped the password work would answer faster and so tell a real account from
+// a made-up one. The fastest of a few tries is compared, which load on the machine cannot fake.
+// The server hashes at its real cost here, as the stored hash does.
+#[tokio::test]
+async fn an_unknown_or_disabled_account_costs_as_much_as_a_wrong_password() {
+    let server = crate::common::full_server().await;
+    let db = server.running.db();
+    let hash = potluck::auth::password::Passwords::new()
+        .hash("pw-123456")
+        .unwrap();
+    for name in ["bob", "gone"] {
+        let user = NewUser::new(name, name).password_hash(&hash);
+        db.create_user(user, &AuditCtx::system()).await.unwrap();
+    }
+    let off = UserPatch::default().disabled(true);
+    db.update_user("gone", off, &AuditCtx::system())
+        .await
+        .unwrap();
+    let url = format!("http://{}/api/v1/session", server.running.http_addr());
+    let fastest = |username: &'static str| {
+        let url = &url;
+        async move {
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..3 {
+                let began = std::time::Instant::now();
+                let body = creds(username, "wrong-one");
+                let answer = client().post(url).json(&body).send().await.unwrap();
+                assert_eq!(answer.status().as_u16(), 401);
+                best = best.min(began.elapsed());
+            }
+            best
+        }
+    };
+    let wrong = fastest("bob").await;
+    for username in ["nobody", "gone"] {
+        let refused = fastest(username).await;
+        assert!(
+            refused * 2 >= wrong,
+            "{username} refused in {refused:?}, a wrong password in {wrong:?}"
+        );
+    }
+}

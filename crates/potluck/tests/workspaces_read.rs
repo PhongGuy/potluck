@@ -94,6 +94,9 @@ async fn the_list_and_me_show_held_workspaces_with_the_highest_role() {
     )
     .await;
     assert_eq!(none, json!([]));
+    let encoded = app.url("/workspaces?x=1&kind=%61pinata");
+    let (_, decoded) = call(&encoded, Method::GET, Some(&bob), None).await;
+    assert_eq!(decoded, list, "the query is read as a query string");
     let (_, empty) = call(&app.url("/workspaces"), Method::GET, Some(&ann), None).await;
     assert_eq!(empty, json!([]), "no grants, no workspaces");
     let (_, all) = call(&app.url("/workspaces"), Method::GET, Some(&root), None).await;

@@ -145,3 +145,54 @@ async fn the_admin_socket_acts_as_system() {
     );
     running.shutdown().await;
 }
+
+// A path segment that is not UTF-8 names nothing, so every route answers the JSON 404.
+#[tokio::test]
+async fn a_path_that_is_not_utf8_is_a_json_404_on_every_route() {
+    let app = test_app().await;
+    let root = api_admin(&app.db).await;
+    let routes = [
+        (Method::PUT, "/teams/core/members/%FF"),
+        (Method::DELETE, "/teams/%FF/members/ada"),
+        (Method::DELETE, "/tokens/%FF"),
+        (Method::GET, "/users/%FF/tokens"),
+        (Method::PATCH, "/users/%FF"),
+        (Method::PUT, "/users/%FF/oidc"),
+        (Method::DELETE, "/users/%FF/oidc"),
+        (Method::POST, "/teams/%FF/workspaces"),
+    ];
+    for (method, path) in routes {
+        let body = (method != Method::GET && method != Method::DELETE).then(|| json!({}));
+        let (status, err) = call(&app.url(path), method.clone(), Some(&root), body).await;
+        assert_eq!(status, 404, "{method} {path}: {err}");
+        assert_eq!(err["error"]["code"], "not_found", "{method} {path}");
+    }
+}
+
+// The caller is judged before the body is read, so no route tells a stranger about its shape.
+#[tokio::test]
+async fn a_caller_without_the_role_is_refused_before_the_body_is_read() {
+    let app = test_app().await;
+    let (_, ada) = api_user(&app.db, "ada").await;
+    let bad = json!({"nonsense": [1, 2, 3]});
+    for (method, path) in [
+        (Method::POST, "/users"),
+        (Method::PUT, "/users/ada/oidc"),
+        (Method::POST, "/teams"),
+    ] {
+        let url = app.url(path);
+        let (status, err) = call(&url, method.clone(), None, Some(bad.clone())).await;
+        assert_eq!(status, 401, "anonymous {method} {path}: {err}");
+        let (status, err) = call(&url, method.clone(), Some(&ada), Some(bad.clone())).await;
+        assert_eq!(status, 403, "member {method} {path}: {err}");
+    }
+    for path in ["/users/ada", "/tokens"] {
+        let method = if path == "/tokens" {
+            Method::POST
+        } else {
+            Method::PATCH
+        };
+        let (status, err) = call(&app.url(path), method, None, Some(bad.clone())).await;
+        assert_eq!(status, 401, "anonymous {path}: {err}");
+    }
+}

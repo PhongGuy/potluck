@@ -29,6 +29,7 @@ pub mod objects;
 mod oidc;
 mod oidc_pages;
 mod overrides;
+mod path;
 pub(crate) mod pushes;
 mod session;
 mod system;

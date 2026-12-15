@@ -1,7 +1,7 @@
 //! Team management for server admins: `/teams` and `/teams/{team}/members/{username}`.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use serde::Deserialize;
 
@@ -13,6 +13,7 @@ use super::error::{ApiError, ApiResult, ErrorResponse};
 use super::events;
 use super::json::ApiJson;
 use super::objects::TeamJson;
+use super::path::ApiPath;
 use super::validate;
 use crate::db::accounts::UserRecord;
 use crate::db::teams::TeamRecord;
@@ -64,7 +65,7 @@ pub(super) async fn add_member(
     State(state): State<AppState>,
     auth: Authenticated,
     ip: ClientIp,
-    Path((team, username)): Path<(String, String)>,
+    ApiPath((team, username)): ApiPath<(String, String)>,
 ) -> ApiResult<Json<TeamJson>> {
     auth.require_server_admin()?;
     let (team, user) = team_and_user(&state, &team, &username).await?;
@@ -81,7 +82,7 @@ pub(super) async fn remove_member(
     State(state): State<AppState>,
     auth: Authenticated,
     ip: ClientIp,
-    Path((team, username)): Path<(String, String)>,
+    ApiPath((team, username)): ApiPath<(String, String)>,
 ) -> ApiResult<StatusCode> {
     auth.require_server_admin()?;
     let (team, user) = team_and_user(&state, &team, &username).await?;

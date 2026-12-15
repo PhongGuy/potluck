@@ -211,6 +211,7 @@ pub fn scan_with(
     }
     let kind = GuardedRules(rules);
     let role = kind_role(env.role());
+    let peels = Peels::ask(git, updates)?;
     // Passes 0 to 5 are path rule, content, message, tip, format and ref protection, so the
     // final sort groups each ref's hits by pass in entry order, then in `check`'s order.
     let mut hits: Vec<(HitKey, Rejection)> = Vec::new();
@@ -226,7 +227,7 @@ pub fn scan_with(
         if update.is_delete() {
             continue;
         }
-        let (target, object) = git.peel(update.new())?;
+        let (target, object) = peels.get(update.new())?;
         let tags = if env.is_import() {
             Vec::new()
         } else {
@@ -315,7 +316,7 @@ pub fn scan_with(
     // Only the server names a kind, so a rule set injected without one is never format-checked.
     if env.kind().is_some() {
         for (ri, update) in updates.iter().enumerate() {
-            if let Some(r) = format_pass(kind, update, diffs[ri].as_deref(), git)? {
+            if let Some(r) = format_pass(kind, update, diffs[ri].as_deref(), &peels, git)? {
                 hits.push((
                     HitKey {
                         ref_index: ri,
@@ -691,13 +692,14 @@ fn format_pass(
     kind: GuardedRules<'_>,
     update: &RefUpdate,
     diff: Option<&[TipEntry]>,
+    peels: &Peels,
     git: &Git,
 ) -> Result<Option<Rejection>, ScanError> {
     let Some(rules) = kind.0 else { return Ok(None) };
     if update.is_delete() {
         return Ok(None);
     }
-    let (new, new_type) = git.peel(update.new())?;
+    let (new, new_type) = peels.get(update.new())?;
     if new_type != ObjectType::Commit {
         return Ok(None);
     }
@@ -731,6 +733,52 @@ fn format_pass(
         file.as_bytes(),
         finding,
     )))
+}
+
+/// The peel of every non-delete update's new value, asked of git once per push. A name's own
+/// failure is kept and raised at the first ref that reads it, where a per-ref peel would fail.
+struct Peels(HashMap<Sha, KeptPeel>);
+
+/// A peel, or the subcommand and detail of its failure, rebuilt on each read.
+type KeptPeel = Result<(Sha, ObjectType), (&'static str, String)>;
+
+impl Peels {
+    fn ask(git: &Git, updates: &[RefUpdate]) -> Result<Peels, ScanError> {
+        let mut names: Vec<Sha> = Vec::new();
+        let mut distinct: HashSet<&Sha> = HashSet::new();
+        for update in updates.iter().filter(|u| !u.is_delete()) {
+            if distinct.insert(update.new()) {
+                names.push(update.new().clone());
+            }
+        }
+        let answers = git.peel_each(&names)?;
+        let mut map = HashMap::with_capacity(names.len());
+        for (name, answer) in names.into_iter().zip(answers) {
+            // A per-name failure is only ever an unreadable reply line; anything else fails now.
+            let kept = match answer {
+                Ok(peeled) => Ok(peeled),
+                Err(GitCmdError::Output { subcommand, detail }) => Err((subcommand, detail)),
+                Err(other) => return Err(ScanError::Git(other)),
+            };
+            map.insert(name, kept);
+        }
+        Ok(Peels(map))
+    }
+
+    /// The peel of `sha`, which must be one of the asked names; any other fails closed.
+    fn get(&self, sha: &Sha) -> Result<(Sha, ObjectType), ScanError> {
+        match self.0.get(sha) {
+            Some(Ok(peeled)) => Ok(peeled.clone()),
+            Some(Err((subcommand, detail))) => Err(ScanError::Git(GitCmdError::Output {
+                subcommand,
+                detail: detail.clone(),
+            })),
+            None => Err(ScanError::Git(GitCmdError::Output {
+                subcommand: "cat-file",
+                detail: "no peel for a pushed tip".to_owned(),
+            })),
+        }
+    }
 }
 
 /// Every blob a pass reads is one git has just named, so a missing size or body fails closed.

@@ -245,30 +245,39 @@ impl Git {
     /// `cat-file --batch-check` on `<sha>^{}`: the peeled object and its type. A missing
     /// object or a type other than commit, tree or blob is `GitCmdError::Output`.
     pub fn peel(&self, sha: &Sha) -> Result<(Sha, ObjectType), GitCmdError> {
-        const SUB: &str = "cat-file";
         let out = self.run(
-            SUB,
+            "cat-file",
             &[OsStr::new("--batch-check")],
             Some(format!("{sha}^{{}}\n").into_bytes()),
         )?;
         let text = String::from_utf8_lossy(&out);
-        let line = text.lines().next().unwrap_or_default();
-        let unexpected = || GitCmdError::Output {
-            subcommand: SUB,
-            detail: format!("{line:?}"),
-        };
-        // A found object answers `<sha> <type> <size>`; `<name> missing` has two fields.
-        let [name, kind, _size] = line.split(' ').collect::<Vec<_>>()[..] else {
-            return Err(unexpected());
-        };
-        let kind = match kind {
-            "commit" => ObjectType::Commit,
-            "tree" => ObjectType::Tree,
-            "blob" => ObjectType::Blob,
-            _ => return Err(unexpected()),
-        };
-        let peeled = Sha::parse(name).map_err(|_| unexpected())?;
-        Ok((peeled, kind))
+        peel_line(text.lines().next().unwrap_or_default())
+    }
+
+    /// `cat-file --batch-check` once over `<sha>^{}` for every name, in order: for each name
+    /// exactly what `peel` returns for it, a per-name failure included. A spawn or exit failure,
+    /// or a reply count other than the input count, fails the whole call. Empty input runs no git.
+    pub fn peel_each(&self, shas: &[Sha]) -> Result<Vec<PeelAnswer>, GitCmdError> {
+        const SUB: &str = "cat-file";
+        if shas.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = Vec::with_capacity(shas.len() * 68);
+        for sha in shas {
+            input.extend_from_slice(sha.as_str().as_bytes());
+            input.extend_from_slice(b"^{}\n");
+        }
+        let out = self.run(SUB, &[OsStr::new("--batch-check")], Some(input))?;
+        let text = String::from_utf8_lossy(&out);
+        let lines: Vec<&str> = text.lines().collect();
+        // Replies pair with names by position, so a lost or extra line fails every name.
+        if lines.len() != shas.len() {
+            return Err(GitCmdError::Output {
+                subcommand: SUB,
+                detail: format!("{} replies for {} names", lines.len(), shas.len()),
+            });
+        }
+        Ok(lines.into_iter().map(peel_line).collect())
     }
 
     /// `merge-base --is-ancestor <old> <new>`: whether `old` is reachable from `new`. git
@@ -714,6 +723,30 @@ impl Git {
         running.finish()?;
         Ok(out)
     }
+}
+
+/// One name's answer within `peel_each`.
+type PeelAnswer = Result<(Sha, ObjectType), GitCmdError>;
+
+/// One `peel` reply line: `<sha> <type> <size>` for a commit, tree or blob, anything else
+/// (a `missing` line, a tag, a malformed line) is `GitCmdError::Output` naming the line.
+fn peel_line(line: &str) -> Result<(Sha, ObjectType), GitCmdError> {
+    let unexpected = || GitCmdError::Output {
+        subcommand: "cat-file",
+        detail: format!("{line:?}"),
+    };
+    // A found object answers `<sha> <type> <size>`; `<name> missing` has two fields.
+    let [name, kind, _size] = line.split(' ').collect::<Vec<_>>()[..] else {
+        return Err(unexpected());
+    };
+    let kind = match kind {
+        "commit" => ObjectType::Commit,
+        "tree" => ObjectType::Tree,
+        "blob" => ObjectType::Blob,
+        _ => return Err(unexpected()),
+    };
+    let peeled = Sha::parse(name).map_err(|_| unexpected())?;
+    Ok((peeled, kind))
 }
 
 /// One name per line, for a `--stdin` or `--batch` git.

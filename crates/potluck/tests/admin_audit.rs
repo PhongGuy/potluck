@@ -127,3 +127,32 @@ async fn target_cells_cover_kind_alone_id_and_none() {
         lines[3]
     );
 }
+
+// A thousand rows is the API's own limit and well past the 64 KiB a small answer fits in.
+#[tokio::test]
+async fn the_largest_audit_page_the_api_allows_can_be_read() {
+    let (dir, _running) = admin_server().await;
+    let mut c = rusqlite::Connection::open(dir.path().join("server.db")).unwrap();
+    c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let tx = c.transaction().unwrap();
+    for i in 0..1000 {
+        tx.execute(
+            "INSERT INTO audit (at, action, actor_kind, actor_name, target_kind, target_name, \
+             workspace, client_ip) VALUES (?1, 'team.member_add', 'user', 'bob', 'team', 'core', \
+             'core/api', '192.0.2.9')",
+            [stamp(i)],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let (result, out) = admin(
+        dir.path(),
+        &["--json", "audit", "--actor", "bob", "--limit", "1000"],
+        "",
+    )
+    .await;
+    result.unwrap();
+    assert!(out.len() > 64 * 1024, "the answer is {} bytes", out.len());
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 1000);
+}

@@ -11,6 +11,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0003_audit.sql"),
     include_str!("migrations/0004_oidc_links.sql"),
     include_str!("migrations/0005_kind_shape.sql"),
+    include_str!("migrations/0006_lookup_indexes.sql"),
 ];
 
 /// Applies the migrations past `PRAGMA user_version` in one transaction and sets
@@ -130,7 +131,7 @@ mod tests {
                 err,
                 DbError::SchemaTooNew {
                     found: 99,
-                    supported: 5
+                    supported: 6
                 }
             ),
             "got {err:?}"
@@ -142,8 +143,8 @@ mod tests {
         let mut c = conn();
         assert_eq!(
             migrate_with(&mut c, MIGRATIONS).unwrap(),
-            5,
-            "schema version 5 applies cleanly"
+            6,
+            "every shipped step applies cleanly"
         );
     }
 
@@ -161,7 +162,7 @@ mod tests {
                  (1, 'user', 7, 'admin'), (1, 'team', 7, 'admin');",
         )
         .unwrap();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 5);
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 6);
         let mut stmt = c
             .prepare("SELECT subject_kind, subject_id FROM grants ORDER BY 1, 2")
             .unwrap();
@@ -180,7 +181,7 @@ mod tests {
     #[test]
     fn version_3_adds_the_audit_table_with_its_actor_check() {
         let mut c = conn();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 5);
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 6);
         c.execute(
             "INSERT INTO audit (at, action, actor_kind) VALUES ('2026-01-01T00:00:00Z', 'x.y', 'system')",
             [],
@@ -260,7 +261,7 @@ mod tests {
              INSERT INTO audit (at, action, actor_kind, workspace) VALUES ('x', 'workspace.create', 'system', 'core/db');",
         )
         .unwrap();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 5);
+        assert_eq!(migrate_with(&mut c, &MIGRATIONS[..5]).unwrap(), 5);
         assert_eq!(foreign_keys(&c), 1, "foreign keys are back on");
         assert_eq!(
             count(
@@ -338,6 +339,30 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(foreign_keys(&c), 0, "after a migration that failed");
+    }
+
+    #[test]
+    fn version_6_indexes_the_token_and_team_lookups() {
+        let mut c = conn();
+        migrate_with(&mut c, &MIGRATIONS[..5]).unwrap();
+        let plan = |c: &rusqlite::Connection, sql: &str| -> String {
+            c.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))
+                .unwrap()
+        };
+        let by_prefix = "SELECT id FROM tokens WHERE prefix = 'x'";
+        let by_user = "SELECT team_id FROM team_members WHERE user_id = 1";
+        assert!(plan(&c, by_prefix).starts_with("SCAN"), "before");
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 6);
+        assert!(
+            plan(&c, by_prefix).contains("INDEX tokens_prefix"),
+            "{}",
+            plan(&c, by_prefix)
+        );
+        assert!(
+            plan(&c, by_user).contains("INDEX team_members_user"),
+            "{}",
+            plan(&c, by_user)
+        );
     }
 
     #[test]

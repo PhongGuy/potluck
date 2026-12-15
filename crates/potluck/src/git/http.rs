@@ -174,7 +174,30 @@ fn observer(
     let state = state.clone();
     let tasks = state.git().tasks().clone();
     Box::new(move |moves: Moves, report: HookReport| {
+        // An outcome that cannot be read may have moved refs, so a claimed override is used up
+        // rather than handed back for a second push to skip the check with.
         let Moves::Known(moves) = moves else {
+            if let Some(claim) = claim {
+                let id = claim.keep();
+                let (workspace_id, pusher) = (ctx.workspace_id(), ctx.pusher().to_owned());
+                tracing::warn!(
+                    workspace_id,
+                    %pusher,
+                    override_id = id,
+                    "push outcome unknown; override used up"
+                );
+                tasks.spawn(async move {
+                    let used = state.db().consume_unknown(workspace_id, id, &pusher).await;
+                    if let Err(err) = used {
+                        tracing::error!(
+                            workspace_id,
+                            override_id = id,
+                            error = %err,
+                            "could not use up the override of an unknown push"
+                        );
+                    }
+                });
+            }
             return;
         };
         // A push that moved refs used the override up, so its claim is kept for the record to

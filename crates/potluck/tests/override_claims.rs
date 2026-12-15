@@ -8,6 +8,7 @@ use potluck::db::audit::AuditFilter;
 use potluck::db::overrides::OverrideRecord;
 use potluck::git::push::{RefMove, ZERO_SHA};
 use potluck::role::Role;
+use potluck::server::start;
 use potluck::slug::Slug;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::common::{
     FullServer, TestAccess, api_admin, api_team, api_user, api_workspace, call, client, failed,
-    full_server, git, git_server, ok, work_tree, write_hook,
+    full_server, git, git_server, ok, parse_config, work_tree, write_hook,
 };
 
 /// `core/api` (unseeded) where `bob` holds write and one override is armed for him.
@@ -315,4 +316,102 @@ async fn an_override_variable_from_the_resolver_never_reaches_the_hook() {
         Some(TOKEN),
         &["push", "-q", &server.url("core", "api"), "main"],
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_whose_outcome_cannot_be_read_uses_the_override_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let calls = dir.path().join("listings");
+    let wrapper = dir.path().join("listing-fails-git");
+    // The first listing is the baseline before receive-pack; the second, in the reaper, fails.
+    crate::common::write_script(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = for-each-ref ]; then\n    echo >> '{calls}'\n    [ $(($(wc -l < '{calls}'))) -ge 2 ] && exit 1\n    break\n  fi\ndone\nexec git \"$@\"\n",
+            calls = calls.display()
+        ),
+    );
+    let config = parse_config(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+        "--public-url",
+        "http://127.0.0.1:8080",
+        "--git",
+        wrapper.to_str().unwrap(),
+    ])
+    .unwrap();
+    let running = start(&config).await.unwrap();
+    let api = format!("http://{}/api/v1", running.http_addr());
+    let root = api_admin(running.db()).await;
+    let (_, bob) = api_user(running.db(), "bob").await;
+    api_team(&api, &root, "core").await;
+    api_workspace(&api, &root, "core", "api", false).await;
+    let (status, _) = call(
+        &format!("{api}/workspaces/core/api/grants/user/bob"),
+        Method::PUT,
+        Some(&root),
+        Some(json!({"role": "write"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, ov) = call(
+        &format!("{api}/workspaces/core/api/overrides"),
+        Method::POST,
+        Some(&root),
+        Some(json!({"for_user": "bob", "reason": "unknown"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{ov}");
+    let id = ov["id"].as_i64().unwrap();
+    write_hook(
+        &data.join("hooks"),
+        &format!("[ \"$POTLUCK_OVERRIDE\" = \"{id}\" ] || exit 1"),
+    );
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let work = work_tree(&home, "work");
+    let url = format!("http://{}/git/core/api.git", running.http_addr());
+    let pushed = tokio::task::spawn_blocking(move || {
+        git(
+            &home,
+            Some(&work),
+            Some(&bob),
+            &["push", "-q", &url, "main"],
+        )
+    });
+    ok(pushed.await.unwrap());
+    let ws = running
+        .db()
+        .workspace_by_slugs("core", "api")
+        .await
+        .unwrap()
+        .unwrap()
+        .id();
+    let row = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = running.db().override_by_id(ws, id).await.unwrap().unwrap();
+            if row.consumed_at().is_some() {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an unreadable outcome uses the override up");
+    assert_eq!(row.consumed_refs(), None, "the moved refs are not known");
+    let used = running
+        .db()
+        .audit(AuditFilter::new().action("override.use").limit(10))
+        .await
+        .unwrap();
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].actor_name(), Some("bob"));
+    assert_eq!(
+        serde_json::from_str::<Value>(used[0].detail().unwrap()).unwrap(),
+        json!({"refs": null, "unknown": true})
+    );
+    running.shutdown().await;
 }

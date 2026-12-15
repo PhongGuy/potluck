@@ -557,3 +557,60 @@ fn metrics_listen_equal_to_listen_is_refused_unless_both_are_port_zero() {
     ])
     .expect("two ephemeral ports never clash");
 }
+
+/// Runs `serve` with `vars` over a data dir that cannot be created, so it parses its options
+/// and then stops, and returns what it printed.
+fn serve_until_the_data_dir(public_url: &str, vars: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_potluck"))
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--public-url",
+            public_url,
+        ])
+        .arg("--data")
+        .arg(file.join("data"))
+        .env_clear()
+        .envs(vars.iter().copied())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "a file is no data dir");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+// Compose files write booleans as 1, true, yes or on; clap's own bool reads only true and false.
+#[test]
+fn boolean_options_read_the_usual_spellings_from_the_environment() {
+    for name in [
+        "POTLUCK_INSECURE_HTTP",
+        "POTLUCK_OIDC_JIT",
+        "POTLUCK_UPDATE_CHECK",
+    ] {
+        for value in ["1", "0", "true", "false", "yes", "no", "on", "off"] {
+            let text = serve_until_the_data_dir("http://127.0.0.1:8080", &[(name, value)]);
+            assert!(!text.contains("invalid value"), "{name}={value}: {text}");
+        }
+        let text = serve_until_the_data_dir("http://127.0.0.1:8080", &[(name, "maybe")]);
+        assert!(text.contains("invalid value"), "{name}=maybe: {text}");
+    }
+}
+
+#[test]
+fn insecure_http_from_the_environment_decides_the_public_url_check() {
+    let url = "http://team.example.com";
+    for off in ["0", "false"] {
+        let text = serve_until_the_data_dir(url, &[("POTLUCK_INSECURE_HTTP", off)]);
+        assert!(
+            text.contains("--insecure-http") && !text.contains("invalid value"),
+            "{off}: {text}"
+        );
+    }
+    for on in ["1", "true"] {
+        let text = serve_until_the_data_dir(url, &[("POTLUCK_INSECURE_HTTP", on)]);
+        assert!(!text.contains("--insecure-http"), "{on}: {text}");
+    }
+}

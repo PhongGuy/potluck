@@ -248,7 +248,8 @@ impl GitEngine {
     /// within `upload_timeout`, spawns git with the spool as stdin and `extra_env` in its
     /// environment, and returns its stdout as the response body. The slot is released when git
     /// and every process left in its group have exited, or at the run limit. A receive-pack over
-    /// `MAX_COMMANDS` commands is `TooManyCommands` before git starts;
+    /// `MAX_COMMANDS` commands is `TooManyCommands`, and one that does not parse `BadCommands`,
+    /// both before git starts;
     /// `on_push`, when given, hears the moves the push achieved once git has exited.
     // Each argument is one facet of the request the route already holds; bundling them would
     // only rename the list.
@@ -752,7 +753,8 @@ impl Drop for GroupKill {
 }
 
 /// Parses the receive-pack command list off the spool and hands the file back rewound. Over the
-/// cap is `TooManyCommands`; any other parse failure is logged and counts as no commands.
+/// cap is `TooManyCommands`; a read failure is `Spawn`; any other parse failure is `BadCommands`,
+/// because git may still accept a list this parser cannot account for.
 async fn read_commands(
     mut file: std::fs::File,
 ) -> Result<(std::fs::File, Vec<RefCommand>), GitError> {
@@ -777,13 +779,8 @@ async fn read_commands(
     match parsed {
         Ok(commands) => Ok((file, commands)),
         Err(CommandError::TooMany { limit }) => Err(GitError::TooManyCommands { limit }),
-        Err(err) => {
-            tracing::warn!(
-                error = &err as &dyn std::error::Error,
-                "cannot parse the receive-pack command list"
-            );
-            Ok((file, Vec::new()))
-        }
+        Err(CommandError::Io(err)) => Err(GitError::Spawn(err)),
+        Err(err) => Err(GitError::BadCommands(err)),
     }
 }
 
@@ -846,6 +843,10 @@ pub enum GitError {
         /// The cap, `MAX_COMMANDS`.
         limit: usize,
     },
+    /// The receive-pack command list does not parse, so the server could not account for what
+    /// the push moves: 400 `invalid_request`.
+    #[error("receive-pack command list cannot be read")]
+    BadCommands(#[source] CommandError),
     /// `<hooks>/pre-receive` is not a regular executable file, so git would accept every push
     /// unchecked: 500 `internal`, logged.
     #[error("pre-receive hook missing or not executable at {}", path.display())]
@@ -872,6 +873,9 @@ impl From<GitError> for ApiError {
             GitError::TooLarge { .. } => ApiError::payload_too_large(err.to_string()),
             // The read error is the useful part for the client, and the variant's own text omits it.
             GitError::Body(ref source) => ApiError::invalid_request(format!("{err}: {source}")),
+            GitError::BadCommands(ref source) => {
+                ApiError::invalid_request(format!("{err}: {source}"))
+            }
             GitError::BadEncoding(_) | GitError::SlowBody(_) | GitError::TooManyCommands { .. } => {
                 ApiError::invalid_request(err.to_string())
             }
@@ -1760,6 +1764,94 @@ mod tests {
             GitLimits::default().processes,
             "the slot came back"
         );
+    }
+
+    // git is more lenient than the parser: it takes a delimiter in place of the flush and
+    // push-certificate framing. Either would land a push the server recorded as moving nothing.
+    #[tokio::test]
+    async fn a_command_list_that_does_not_parse_is_refused_before_git_runs() {
+        use crate::git::push::list_refs;
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo) = engine_in(dir.path(), GitLimits::default()).await;
+        let (body, tip) = push_body(dir.path());
+        let line_len = usize::from_str_radix(std::str::from_utf8(&body[..4]).unwrap(), 16).unwrap();
+        let (line, rest) = body.split_at(line_len);
+        let pack = &rest[4..];
+        let pkt = |text: &str| format!("{:04x}{text}", text.len() + 4).into_bytes();
+        let mut delim = line.to_vec();
+        delim.extend_from_slice(b"0001");
+        delim.extend_from_slice(pack);
+        let mut cert = pkt("push-cert\0report-status\n");
+        for text in ["certificate version 0.1\n", "pusher someone\n", "\n"] {
+            cert.extend(pkt(text));
+        }
+        cert.extend(pkt(&format!(
+            "{} {tip} refs/heads/main\n",
+            crate::git::push::ZERO_SHA
+        )));
+        cert.extend(pkt("push-cert-end\n"));
+        cert.extend_from_slice(b"0000");
+        cert.extend_from_slice(pack);
+        for (shape, body) in [("delimiter", delim), ("push certificate", cert)] {
+            let (on_push, moved) = observer();
+            let err = engine
+                .rpc(
+                    Service::ReceivePack,
+                    &repo,
+                    false,
+                    None,
+                    &[],
+                    Body::from(body),
+                    Some(on_push),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, GitError::BadCommands(_)),
+                "{shape}: got {err:?}"
+            );
+            let api = ApiError::from(err);
+            assert_eq!(
+                (api.status(), api.code().as_str()),
+                (400, "invalid_request"),
+                "{shape}"
+            );
+            assert!(moved.await.is_err(), "{shape}: the observer was dropped");
+            let refs = list_refs(&engine.repos, &repo).await.unwrap();
+            assert!(refs.is_empty(), "{shape}: no ref landed: {refs:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_push_naming_its_tip_in_uppercase_hex_is_still_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo) = engine_in(dir.path(), GitLimits::default()).await;
+        let (body, tip) = push_body(dir.path());
+        let text = String::from_utf8_lossy(&body[..120]).into_owned();
+        assert!(text.contains(&tip), "the command names the tip");
+        let at = text.find(&tip).unwrap();
+        let mut body = body;
+        body[at..at + tip.len()].make_ascii_uppercase();
+        let (on_push, moved) = observer();
+        let out = engine
+            .rpc(
+                Service::ReceivePack,
+                &repo,
+                false,
+                None,
+                &[],
+                Body::from(body),
+                Some(on_push),
+            )
+            .await
+            .unwrap();
+        let _ = collect(out).await;
+        let moves = tokio::time::timeout(Duration::from_secs(10), moved)
+            .await
+            .unwrap()
+            .unwrap();
+        let landed: Vec<(&str, &str)> = moves.iter().map(|m| (m.ref_name(), m.new_sha())).collect();
+        assert_eq!(landed, [("refs/heads/main", tip.as_str())]);
     }
 
     /// Whether `pid` has exited: gone from /proc, or a zombie waiting for its new parent.

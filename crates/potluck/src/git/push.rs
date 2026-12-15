@@ -115,7 +115,8 @@ pub enum CommandError {
 
 /// Reads pkt-lines from `body` up to the first flush (`0000`) and returns the commands.
 /// `shallow <sha>` lines are skipped; the first command's `\0capabilities` suffix and a trailing
-/// `\n` are dropped; a sha is 40 or 64 hex digits and the ref is non-empty. Nothing past the
+/// `\n` are dropped; a sha is 40 or 64 hex digits, returned in lowercase, and the ref is
+/// non-empty, with bytes that are not UTF-8 replaced. Nothing past the
 /// flush is read. The `MAX_COMMANDS + 1`th command is `TooMany` and reading stops there.
 pub fn parse_commands<R: Read>(mut body: R) -> Result<Vec<RefCommand>, CommandError> {
     let mut commands = Vec::new();
@@ -136,27 +137,37 @@ pub fn parse_commands<R: Read>(mut body: R) -> Result<Vec<RefCommand>, CommandEr
         }
         let mut payload = vec![0u8; len - 4];
         read_exact(&mut body, &mut payload)?;
-        let text = std::str::from_utf8(&payload).map_err(|_| malformed())?;
-        let text = text.strip_suffix('\n').unwrap_or(text);
-        if text.starts_with("shallow ") {
+        let line_bytes = payload.strip_suffix(b"\n").unwrap_or(&payload);
+        if line_bytes.starts_with(b"shallow ") {
             continue;
         }
-        let text = text.split('\0').next().unwrap_or(text);
-        let mut parts = text.splitn(3, ' ');
+        let command = line_bytes.split(|&b| b == 0).next().unwrap_or(line_bytes);
+        let mut parts = command.splitn(3, |&b| b == b' ');
         let (Some(old), Some(new), Some(ref_name)) = (parts.next(), parts.next(), parts.next())
         else {
+            return Err(malformed());
+        };
+        let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new)) else {
             return Err(malformed());
         };
         if !is_sha(old) || !is_sha(new) || ref_name.is_empty() {
             return Err(malformed());
         }
+        // The pre-receive check refuses a whole push over one ref name that is not UTF-8 and
+        // says so to the pusher, so that name is kept lossily here and never matches a ref.
+        let ref_name = &String::from_utf8_lossy(ref_name);
         // Checked before reading further, so an endless body is cut off at the cap.
         if commands.len() == MAX_COMMANDS {
             return Err(CommandError::TooMany {
                 limit: MAX_COMMANDS,
             });
         }
-        commands.push(RefCommand::new(old, new, ref_name));
+        // git lists ids in lowercase, and takes either case in a command.
+        commands.push(RefCommand::new(
+            &old.to_ascii_lowercase(),
+            &new.to_ascii_lowercase(),
+            ref_name,
+        ));
     }
     Ok(commands)
 }

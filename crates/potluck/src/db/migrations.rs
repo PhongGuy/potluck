@@ -14,13 +14,16 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 ];
 
 /// Applies the migrations past `PRAGMA user_version` in one transaction and sets
-/// `user_version` to `migrations.len()`. A database already past that version is refused, and
-/// so is a step that leaves a dangling foreign key.
+/// `user_version` to `migrations.len()`. A database already at that version is left untouched;
+/// one past it is refused, and so is a step that leaves a dangling foreign key.
 pub(crate) fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<u32, DbError> {
     let found = user_version(conn)?;
     let supported = u32::try_from(migrations.len()).map_err(|e| DbError::Sqlite(e.to_string()))?;
     if found > supported {
         return Err(DbError::SchemaTooNew { found, supported });
+    }
+    if found == supported {
+        return Ok(found);
     }
     // A table rebuild drops a referenced table, which with foreign keys on would cascade-delete
     // its children. The pragma only changes outside a transaction, so it is switched off around
@@ -28,8 +31,11 @@ pub(crate) fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result
     let enforced: bool = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
     conn.pragma_update(None, "foreign_keys", false)?;
     let result = apply(conn, &migrations[found as usize..], supported);
-    conn.pragma_update(None, "foreign_keys", enforced)?;
-    result
+    let restored = conn.pragma_update(None, "foreign_keys", enforced);
+    // The migration's own failure is the one worth reporting when both fail.
+    let version = result?;
+    restored?;
+    Ok(version)
 }
 
 /// Runs `steps` and sets `user_version` to `supported` in one transaction, which a failing
@@ -43,8 +49,15 @@ fn apply(conn: &mut Connection, steps: &[&str], supported: u32) -> Result<u32, D
         r.get(0)
     })?;
     if dangling > 0 {
+        // A rowid is null for a WITHOUT ROWID table.
+        let (table, rowid, parent): (String, Option<i64>, String) = tx.query_row(
+            "SELECT \"table\", rowid, parent FROM pragma_foreign_key_check LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let rowid = rowid.map_or_else(|| "?".to_owned(), |id| id.to_string());
         return Err(DbError::Sqlite(format!(
-            "migration left {dangling} dangling foreign key reference(s)"
+            "migration left {dangling} dangling foreign key reference(s), first: table {table} rowid {rowid} references {parent}"
         )));
     }
     tx.pragma_update(None, "user_version", supported)?;
@@ -282,9 +295,49 @@ mod tests {
         assert!(insert("api", "apinata").is_err(), "slug is unique per team");
         insert("boards", "placemat").unwrap();
         insert("kebab", "some-kind_2").unwrap();
-        for bad in ["", "Bad Kind", "UPPER", "dots.not", &"a".repeat(65)] {
+        for bad in [
+            "",
+            "Bad Kind",
+            "UPPER",
+            "dots.not",
+            "a\0B!",
+            &"a".repeat(65),
+        ] {
             assert!(insert("x", bad).is_err(), "{bad:?} is refused");
         }
+        assert!(
+            c.execute("UPDATE workspaces SET import_pending = 2", [])
+                .is_err(),
+            "import_pending keeps its check"
+        );
+    }
+
+    // A hand edit can leave a dangling row; a start with nothing to migrate must not trip on it.
+    #[test]
+    fn a_database_already_at_the_latest_version_is_left_alone() {
+        let steps = ["CREATE TABLE p (id INTEGER PRIMARY KEY);
+                      CREATE TABLE c (p INTEGER REFERENCES p(id));"];
+        let mut c = conn();
+        migrate_with(&mut c, &steps).unwrap();
+        c.pragma_update(None, "foreign_keys", false).unwrap();
+        c.execute("INSERT INTO c VALUES (5)", []).unwrap();
+        c.pragma_update(None, "foreign_keys", true).unwrap();
+        assert_eq!(migrate_with(&mut c, &steps).unwrap(), 1);
+        assert_eq!(foreign_keys(&c), 1);
+    }
+
+    #[test]
+    fn foreign_keys_stay_off_when_they_started_off() {
+        let mut c = conn();
+        c.pragma_update(None, "foreign_keys", false).unwrap();
+        migrate_with(&mut c, &["CREATE TABLE a (x INTEGER)"]).unwrap();
+        assert_eq!(foreign_keys(&c), 0, "after a migration that ran");
+        migrate_with(
+            &mut c,
+            &["CREATE TABLE a (x INTEGER)", "CREATE TABLE a (x INTEGER)"],
+        )
+        .unwrap_err();
+        assert_eq!(foreign_keys(&c), 0, "after a migration that failed");
     }
 
     #[test]
@@ -308,7 +361,13 @@ mod tests {
                INSERT INTO c VALUES (5);"],
         )
         .unwrap_err();
-        assert!(matches!(err, DbError::Sqlite(_)), "got {err:?}");
+        let DbError::Sqlite(text) = &err else {
+            panic!("got {err:?}");
+        };
+        assert_eq!(
+            text,
+            "migration left 1 dangling foreign key reference(s), first: table c rowid 1 references p"
+        );
         assert_eq!(user_version(&c).unwrap(), 0, "user_version is untouched");
         assert_eq!(
             count(

@@ -82,7 +82,7 @@ impl WorkspaceRecord {
         &self.name
     }
 
-    /// The kind name, `apinata` or `dbento`.
+    /// The kind name, as its rules crate registers it.
     pub fn kind(&self) -> &str {
         &self.kind
     }

@@ -224,10 +224,15 @@ pub(crate) struct GrantChange<'a> {
     pub(crate) new: Option<&'a str>,
 }
 
-/// The `override.use` detail: how many refs the consuming push moved.
+/// The `override.use` detail: how many refs the consuming push moved, or null with `unknown`
+/// when its moves could not be read, or with `interrupted` when a restart found it mid-push.
 #[derive(serde::Serialize)]
 pub(crate) struct OverrideUsed {
-    pub(crate) refs: usize,
+    pub(crate) refs: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unknown: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) interrupted: bool,
 }
 
 /// The `push.relaxation` detail: the ref, the shas it moved between, the relaxed rule, and the

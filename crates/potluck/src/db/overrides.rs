@@ -136,6 +136,8 @@ pub enum Disarmed {
     Consumed,
     /// No such override on this workspace.
     Missing,
+    /// A push holds it right now.
+    InUse,
 }
 
 /// What `record_push` changed.
@@ -293,8 +295,8 @@ impl Db {
         .await
     }
 
-    /// Removes an armed override and writes its `override.disarm` row in one transaction; see
-    /// `Disarmed`. Only `Removed` writes a row.
+    /// Removes an armed, unclaimed override and writes its `override.disarm` row in one
+    /// transaction; see `Disarmed`. Only `Removed` writes a row.
     pub async fn disarm_override(
         &self,
         workspace_id: i64,
@@ -306,17 +308,19 @@ impl Db {
         // a failed audit insert keeps it armed.
         self.call(move |conn| {
             let tx = conn.transaction()?;
-            let found: Option<Option<String>> = tx
+            let found: Option<(Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT consumed_at FROM overrides WHERE id = ?1 AND workspace_id = ?2",
+                    "SELECT consumed_at, claimed_at FROM overrides \
+                     WHERE id = ?1 AND workspace_id = ?2",
                     [id, workspace_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
             match found {
                 None => Ok(Disarmed::Missing),
-                Some(Some(_)) => Ok(Disarmed::Consumed),
-                Some(None) => {
+                Some((Some(_), _)) => Ok(Disarmed::Consumed),
+                Some((None, Some(_))) => Ok(Disarmed::InUse),
+                Some((None, None)) => {
                     let entry = override_entry(&tx, AuditAction::OverrideDisarm, id)?;
                     tx.execute(
                         "DELETE FROM overrides WHERE id = ?1 AND workspace_id = ?2",
@@ -327,6 +331,76 @@ impl Db {
                     Ok(Disarmed::Removed)
                 }
             }
+        })
+        .await
+    }
+
+    /// Consumes an override whose push's moves cannot be read: `consumed_at = now`,
+    /// `consumed_refs` NULL, and `override.use` by `pusher` with `{refs: null, unknown: true}`,
+    /// in one transaction. True when it was unconsumed; the import state is not touched.
+    pub async fn consume_unknown(
+        &self,
+        workspace_id: i64,
+        id: i64,
+        pusher: &str,
+    ) -> Result<bool, DbError> {
+        let pusher = pusher.to_owned();
+        let used = OverrideUsed {
+            refs: None,
+            unknown: true,
+            interrupted: false,
+        };
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let consumed = tx.execute(
+                "UPDATE overrides SET consumed_at = ?1, consumed_refs = NULL \
+                 WHERE id = ?2 AND workspace_id = ?3 AND consumed_at IS NULL",
+                params![clock::now_rfc3339(), id, workspace_id],
+            )? > 0;
+            if consumed {
+                let pusher_id: i64 = tx.query_row(
+                    "SELECT id FROM users WHERE username = ?1",
+                    [&pusher],
+                    |row| row.get(0),
+                )?;
+                let entry = override_entry(&tx, AuditAction::OverrideUse, id)?.detail(&used)?;
+                audit::insert(&tx, &AuditCtx::user(pusher_id, &pusher), &entry)?;
+            }
+            tx.commit()?;
+            Ok(consumed)
+        })
+        .await
+    }
+
+    /// At startup: every claimed, unconsumed override becomes consumed with `consumed_refs`
+    /// NULL, each with an `override.use` by `system` detailed `{refs: null, interrupted: true}`,
+    /// in one transaction. Returns how many.
+    pub async fn reconcile_claims(&self) -> Result<usize, DbError> {
+        let used = OverrideUsed {
+            refs: None,
+            unknown: false,
+            interrupted: true,
+        };
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let ids = tx
+                .prepare(
+                    "SELECT id FROM overrides \
+                     WHERE claimed_at IS NOT NULL AND consumed_at IS NULL ORDER BY id",
+                )?
+                .query_map([], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let now = clock::now_rfc3339();
+            for &id in &ids {
+                tx.execute(
+                    "UPDATE overrides SET consumed_at = ?1, consumed_refs = NULL WHERE id = ?2",
+                    params![now, id],
+                )?;
+                let entry = override_entry(&tx, AuditAction::OverrideUse, id)?.detail(&used)?;
+                audit::insert(&tx, &AuditCtx::system(), &entry)?;
+            }
+            tx.commit()?;
+            Ok(ids.len())
         })
         .await
     }
@@ -346,7 +420,11 @@ impl Db {
         pusher: &str,
     ) -> Result<Recorded, DbError> {
         let pusher = pusher.to_owned();
-        let used = OverrideUsed { refs: moves.len() };
+        let used = OverrideUsed {
+            refs: Some(moves.len()),
+            unknown: false,
+            interrupted: false,
+        };
         let refs = serde_json::to_string(moves)
             .map_err(|err| DbError::Sqlite(format!("could not encode the moved refs: {err}")))?;
         let moved: Vec<(String, String, String)> = moves
@@ -876,5 +954,129 @@ mod tests {
         db.ping().await.unwrap();
         let row = db.override_by_id(ws, ov).await.unwrap().unwrap();
         assert_eq!(row.claimed_at(), None, "an undelivered claim is released");
+    }
+
+    async fn audit_rows(db: &Db, action: &str) -> Vec<super::super::audit::AuditRecord> {
+        let filter = super::super::audit::AuditFilter::new().action(action);
+        let mut rows = db.audit(filter).await.unwrap();
+        rows.reverse();
+        rows
+    }
+
+    fn detail(row: &super::super::audit::AuditRecord) -> serde_json::Value {
+        serde_json::from_str(row.detail().expect("a detail")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_unknown_outcome_consumes_the_claimed_override_with_no_refs() {
+        let (_dir, db, ws, ov) = seeded().await;
+        db.claim_override(ws, ov).await.unwrap().unwrap().keep();
+        assert!(db.consume_unknown(ws, ov, "bob").await.unwrap());
+        let row = db.override_by_id(ws, ov).await.unwrap().unwrap();
+        assert!(row.consumed_at().is_some());
+        assert_eq!(row.consumed_refs(), None, "the moved refs are not known");
+        let used = audit_rows(&db, "override.use").await;
+        assert_eq!(used.len(), 1);
+        assert_eq!(
+            (
+                used[0].actor_kind(),
+                used[0].actor_name(),
+                used[0].target_id()
+            ),
+            ("user", Some("bob"), Some(ov))
+        );
+        assert_eq!(
+            detail(&used[0]),
+            serde_json::json!({"refs": null, "unknown": true})
+        );
+        assert!(
+            !db.consume_unknown(ws, ov, "bob").await.unwrap(),
+            "an override is consumed once"
+        );
+        assert_eq!(audit_rows(&db, "override.use").await.len(), 1);
+        assert!(import_pending(&db).await, "the import state is left alone");
+    }
+
+    #[tokio::test]
+    async fn a_known_push_still_records_its_ref_count() {
+        let (_dir, db, ws, ov) = seeded().await;
+        db.record_push(
+            ws,
+            Some(ov),
+            &[RefMove::new("refs/heads/main", ZERO_SHA, A)],
+            "bob",
+        )
+        .await
+        .unwrap();
+        let used = audit_rows(&db, "override.use").await;
+        assert_eq!(detail(&used[0]), serde_json::json!({"refs": 1}));
+    }
+
+    #[tokio::test]
+    async fn reconcile_consumes_only_claimed_overrides_as_interrupted() {
+        let (_dir, db, ws, ov) = seeded().await;
+        db.call(|c| {
+            Ok(c.execute_batch(
+                "INSERT INTO overrides (id, workspace_id, for_user_id, reason, armed_by, armed_at) VALUES (6, 1, 1, 'free', 'root', '2026-01-02T00:00:00Z')",
+            )?)
+        })
+        .await
+        .unwrap();
+        db.claim_override(ws, ov).await.unwrap().unwrap().keep();
+        assert_eq!(db.reconcile_claims().await.unwrap(), 1);
+        let claimed = db.override_by_id(ws, ov).await.unwrap().unwrap();
+        assert!(
+            claimed.consumed_at().is_some(),
+            "a crash mid-push uses the override up"
+        );
+        assert_eq!(claimed.consumed_refs(), None);
+        let free = db.override_by_id(ws, 6).await.unwrap().unwrap();
+        assert_eq!(
+            (free.consumed_at(), free.claimed_at()),
+            (None, None),
+            "an unclaimed override stays armed"
+        );
+        let used = audit_rows(&db, "override.use").await;
+        assert_eq!(used.len(), 1);
+        assert_eq!(
+            (used[0].actor_kind(), used[0].target_id()),
+            ("system", Some(ov))
+        );
+        assert_eq!(
+            detail(&used[0]),
+            serde_json::json!({"refs": null, "interrupted": true})
+        );
+        assert_eq!(
+            db.reconcile_claims().await.unwrap(),
+            0,
+            "nothing left to reconcile"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claimed_override_cannot_be_disarmed_until_released() {
+        let (_dir, db, ws, ov) = seeded().await;
+        let claim = db.claim_override(ws, ov).await.unwrap().unwrap();
+        assert_eq!(
+            db.disarm_override(ws, ov, &AuditCtx::system())
+                .await
+                .unwrap(),
+            Disarmed::InUse
+        );
+        assert!(
+            db.override_by_id(ws, ov).await.unwrap().is_some(),
+            "the row stays"
+        );
+        assert!(
+            audit_rows(&db, "override.disarm").await.is_empty(),
+            "no disarm row"
+        );
+        drop(claim);
+        assert_eq!(
+            db.disarm_override(ws, ov, &AuditCtx::system())
+                .await
+                .unwrap(),
+            Disarmed::Removed
+        );
     }
 }

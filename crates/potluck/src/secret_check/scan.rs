@@ -231,6 +231,10 @@ pub fn scan_with(
     // and keeps each object to the first ref that lists it.
     let mut messages: Vec<Sha> = Vec::new();
     let mut message_slots: HashMap<Sha, (usize, usize)> = HashMap::new();
+    // Gather each ref's git answers in stdin order; a commit list's entries come later from
+    // one diff over every list, which `new_commits` keeps disjoint by excluding earlier targets.
+    let mut gathered = Vec::new();
+    let mut lists: Vec<Vec<Sha>> = Vec::new();
     for (ri, update) in updates.iter().enumerate() {
         if update.is_delete() {
             continue;
@@ -253,10 +257,9 @@ pub fn scan_with(
                 } else {
                     git.new_objects(&target, &[])?
                 };
-                let entries = git.changed_entries(&commits)?;
                 seen_set.insert(target.clone());
                 seen.push(target);
-                (entries, Some(fresh), commits)
+                (None, Some(fresh), commits)
             }
             ObjectType::Commit | ObjectType::Tree => {
                 let entries = match trees.entry(target) {
@@ -266,10 +269,23 @@ pub fn scan_with(
                         slot.insert(listed).clone()
                     }
                 };
-                (entries, None, Vec::new())
+                (Some(entries), None, Vec::new())
             }
-            ObjectType::Blob => (vec![Entry::new(b"/".to_vec(), target)], None, Vec::new()),
+            ObjectType::Blob => (
+                Some(vec![Entry::new(b"/".to_vec(), target)]),
+                None,
+                Vec::new(),
+            ),
         };
+        gathered.push((ri, entries, fresh, tags));
+        lists.push(commits);
+    }
+    let diffed = git.changed_entries_each(&lists)?;
+    for (((ri, listed, fresh, tags), commits), diffed) in
+        gathered.into_iter().zip(lists).zip(diffed)
+    {
+        let update = &updates[ri];
+        let entries = listed.unwrap_or(diffed);
         for sha in commits.into_iter().chain(tags) {
             if let hash_map::Entry::Vacant(slot) = message_slots.entry(sha.clone()) {
                 slot.insert((ri, messages.len()));

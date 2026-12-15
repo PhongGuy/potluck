@@ -414,3 +414,89 @@ fn an_import_lists_each_target_tree_by_its_own_name() {
         .collect();
     assert_eq!(rows, ["refs/heads/b creds.txt aws"]);
 }
+
+#[test]
+fn changed_entries_each_matches_changed_entries_per_list() {
+    let s = Scratch::new();
+    let h = crate::common::scratch::staged_history(&s);
+    let plain = git_for(&s);
+    let after_merge = plain.new_commits(&sha(&h.tip), &[sha(&h.merge)]).unwrap();
+    let to_merge = plain.new_commits(&sha(&h.merge), &[]).unwrap();
+    s.git(
+        Some(&s.work),
+        &["commit", "-q", "--allow-empty", "-m", "empty"],
+    );
+    let empty = vec![sha(&s.stage("main"))];
+    let lists = vec![
+        after_merge.clone(),
+        Vec::new(),
+        to_merge.clone(),
+        empty.clone(),
+    ];
+    let log = s.dir.path().join("spawns.log");
+    let git = counting_git(&s, &log);
+    let each = git.changed_entries_each(&lists).unwrap();
+    assert_eq!(spawns(&log).len(), 1);
+    let want: Vec<_> = lists
+        .iter()
+        .map(|l| plain.changed_entries(l).unwrap())
+        .collect();
+    assert_eq!(each, want);
+    assert!(
+        each[2].iter().any(|e| e.path() == b"environments/dev.yml"),
+        "the merge's side"
+    );
+    assert!(each[3].is_empty(), "an empty commit has no entries");
+    assert_eq!(
+        git.changed_entries_each(&[Vec::new(), Vec::new()]).unwrap(),
+        vec![Vec::new(), Vec::new()]
+    );
+    assert_eq!(spawns(&log).len(), 1, "all lists empty runs no git");
+}
+
+#[test]
+fn the_entries_of_a_push_are_one_diff_tree_call() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    s.commit("seed");
+    s.publish("main");
+    let mut updates = Vec::new();
+    for i in 0..3 {
+        s.write(&format!("d{i}/.env"), b"K=v\n");
+        let c = s.commit(&format!("c{i}"));
+        s.git(Some(&s.work), &["branch", &format!("b{i}")]);
+        s.stage(&format!("b{i}"));
+        updates.push(created(&c, &format!("refs/heads/b{i}")));
+    }
+    let log = s.dir.path().join("spawns.log");
+    let found = scan(
+        &HookEnv::new(None, false, None),
+        &updates,
+        &counting_git(&s, &log),
+    )
+    .unwrap();
+    let rows: Vec<String> = found
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {} {}",
+                String::from_utf8_lossy(r.ref_name()),
+                String::from_utf8_lossy(r.path()),
+                r.finding().rule()
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "refs/heads/b0 d0/.env env_file",
+            "refs/heads/b1 d1/.env env_file",
+            "refs/heads/b2 d2/.env env_file"
+        ]
+    );
+    let diffs = spawns(&log)
+        .iter()
+        .filter(|l| l.starts_with("diff-tree"))
+        .count();
+    assert_eq!(diffs, 1, "{:?}", spawns(&log));
+}

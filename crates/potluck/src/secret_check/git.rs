@@ -402,39 +402,67 @@ impl Git {
         if commits.is_empty() {
             return Ok(Vec::new());
         }
-        let args = ["-r", "-m", "--root", "-z", "--stdin"].map(OsStr::new);
-        let out = self.run(SUB, &args, Some(name_lines(commits)))?;
-        let unexpected = |record: &[u8]| GitCmdError::Output {
-            subcommand: SUB,
-            detail: format!("{:?}", String::from_utf8_lossy(record)),
-        };
-        // Records alternate: a commit name on its own, or an entry header followed by its
-        // path. Without rename detection every header carries exactly one path.
+        let out = self.run(SUB, &DIFF_STDIN.map(OsStr::new), Some(name_lines(commits)))?;
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
-        let mut records = out.split(|&b| b == 0).filter(|r| !r.is_empty());
-        while let Some(record) = records.next() {
-            let Some(header) = record.strip_prefix(b":") else {
-                parse_sha(record).ok_or_else(|| unexpected(record))?;
-                continue;
-            };
-            let path = records.next().ok_or_else(|| unexpected(record))?;
-            let fields: Vec<&[u8]> = header.split(|&b| b == b' ').collect();
-            let [_old_mode, new_mode, _old_sha, new_sha, status] = fields[..] else {
-                return Err(unexpected(record));
-            };
-            if !matches!(status, b"A" | b"M" | b"T") || new_mode == b"160000" {
-                continue;
-            }
-            let entry = Entry::new(
-                path.to_vec(),
-                parse_sha(new_sha).ok_or_else(|| unexpected(record))?,
-            );
-            if seen.insert(entry.clone()) {
+        diff_records(&out, |record| {
+            if let DiffRecord::Entry(entry) = record
+                && seen.insert(entry.clone())
+            {
                 entries.push(entry);
             }
-        }
+            Ok(())
+        })?;
         Ok(entries)
+    }
+
+    /// `diff-tree -r -m --root -z --stdin` once over every list's commits: per list, exactly what
+    /// `changed_entries` returns for that list alone. A commit is fed once and its entries go to
+    /// the first list naming it; a header naming no fed commit is `GitCmdError::Output`. All lists
+    /// empty runs no git.
+    pub fn changed_entries_each(&self, lists: &[Vec<Sha>]) -> Result<Vec<Vec<Entry>>, GitCmdError> {
+        const SUB: &str = "diff-tree";
+        let mut owner: HashMap<&Sha, usize> = HashMap::new();
+        let mut fed = Vec::new();
+        for (li, list) in lists.iter().enumerate() {
+            for commit in list {
+                owner.entry(commit).or_insert_with(|| {
+                    fed.push(commit.clone());
+                    li
+                });
+            }
+        }
+        let mut each: Vec<Vec<Entry>> = vec![Vec::new(); lists.len()];
+        if fed.is_empty() {
+            return Ok(each);
+        }
+        let out = self.run(SUB, &DIFF_STDIN.map(OsStr::new), Some(name_lines(&fed)))?;
+        // Each header routes the entries after it to its commit's list; an entry with no
+        // header before it, or a header git was not fed, fails closed.
+        let mut seen: Vec<HashSet<Entry>> = vec![HashSet::new(); lists.len()];
+        let mut current: Option<usize> = None;
+        diff_records(&out, |record| {
+            let stray = |detail: String| GitCmdError::Output {
+                subcommand: SUB,
+                detail,
+            };
+            match record {
+                DiffRecord::Commit(commit) => {
+                    let li = owner
+                        .get(&commit)
+                        .ok_or_else(|| stray(format!("{:?}", commit.as_str())))?;
+                    current = Some(*li);
+                }
+                DiffRecord::Entry(entry) => {
+                    let li = current.ok_or_else(|| stray(entry.path_lossy()))?;
+                    if seen[li].insert(entry.clone()) {
+                        each[li].push(entry);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(each)
     }
 
     /// `diff-tree -r -z <old> <new>`: every path whose blob differs between the two trees,
@@ -818,6 +846,50 @@ fn first_tokens(subcommand: &'static str, out: &[u8]) -> Result<Vec<Sha>, GitCmd
             })
         })
         .collect()
+}
+
+/// `diff-tree` arguments shared by `changed_entries` and `changed_entries_each`.
+const DIFF_STDIN: [&str; 5] = ["-r", "-m", "--root", "-z", "--stdin"];
+
+/// One record of `diff-tree -r -z --stdin` output, as `diff_records` hands it on.
+enum DiffRecord {
+    Commit(Sha),
+    Entry(Entry),
+}
+
+/// Walks `diff-tree -r -z --stdin` output: each commit-name header, and each path added,
+/// modified or type-changed outside a gitlink; deletions and gitlinks are skipped. A record of
+/// any other shape is `GitCmdError::Output`, as is any error `each` returns.
+fn diff_records(
+    out: &[u8],
+    mut each: impl FnMut(DiffRecord) -> Result<(), GitCmdError>,
+) -> Result<(), GitCmdError> {
+    let unexpected = |record: &[u8]| GitCmdError::Output {
+        subcommand: "diff-tree",
+        detail: format!("{:?}", String::from_utf8_lossy(record)),
+    };
+    // Records alternate: a commit name on its own, or an entry header followed by its path.
+    // Without rename detection every header carries exactly one path.
+    let mut records = out.split(|&b| b == 0).filter(|r| !r.is_empty());
+    while let Some(record) = records.next() {
+        let Some(header) = record.strip_prefix(b":") else {
+            each(DiffRecord::Commit(
+                parse_sha(record).ok_or_else(|| unexpected(record))?,
+            ))?;
+            continue;
+        };
+        let path = records.next().ok_or_else(|| unexpected(record))?;
+        let fields: Vec<&[u8]> = header.split(|&b| b == b' ').collect();
+        let [_old_mode, new_mode, _old_sha, new_sha, status] = fields[..] else {
+            return Err(unexpected(record));
+        };
+        if !matches!(status, b"A" | b"M" | b"T") || new_mode == b"160000" {
+            continue;
+        }
+        let sha = parse_sha(new_sha).ok_or_else(|| unexpected(record))?;
+        each(DiffRecord::Entry(Entry::new(path.to_vec(), sha)))?;
+    }
+    Ok(())
 }
 
 /// One name per line, for a `--stdin` or `--batch` git.

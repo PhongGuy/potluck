@@ -614,3 +614,21 @@ fn insecure_http_from_the_environment_decides_the_public_url_check() {
         assert!(!text.contains("--insecure-http"), "{on}: {text}");
     }
 }
+
+// The hook runs git from inside a repository, so a path with a directory in it must not depend
+// on where the server was started. A bare name is still looked up on PATH.
+#[test]
+fn a_relative_git_path_is_made_absolute_and_a_bare_name_is_kept() {
+    let base = ["--public-url", "http://127.0.0.1:8080"];
+    let with = |git: &str| parse_config(&[base[0], base[1], "--git", git]).unwrap();
+    assert_eq!(with("git").git(), std::path::Path::new("git"));
+    let relative = with("tools/git");
+    assert_eq!(
+        relative.git(),
+        std::env::current_dir().unwrap().join("tools/git")
+    );
+    assert_eq!(
+        with("/usr/bin/git").git(),
+        std::path::Path::new("/usr/bin/git")
+    );
+}

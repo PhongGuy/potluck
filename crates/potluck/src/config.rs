@@ -352,6 +352,13 @@ impl TryFrom<ServeArgs> for Config {
             path: args.data.clone(),
             reason: e.to_string(),
         })?;
+        // A bare name is looked up on PATH wherever git runs; a path with a directory in it
+        // would resolve against the repository the hook runs in, so it is pinned here.
+        let git = if args.git.components().count() > 1 {
+            std::path::absolute(&args.git).unwrap_or(args.git)
+        } else {
+            args.git
+        };
         let trusted_proxies = parse_trusted_proxies(&args.trusted_proxies)?;
         let oidc = crate::oidc::OidcSettings::from_flags(
             args.oidc_issuer.as_deref(),
@@ -372,7 +379,7 @@ impl TryFrom<ServeArgs> for Config {
             listen: args.listen,
             data,
             public_url,
-            git: args.git,
+            git,
             max_push_bytes: args.max_push_bytes,
             git_max_runtime: Duration::from_secs(args.git_max_runtime_secs),
             log: args.log,

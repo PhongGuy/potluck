@@ -18,14 +18,15 @@ use crate::unicode::inert;
 /// `Git::from_env()`, writes the report to stderr. Exit 0 accepts; exit 1 refuses. A ref name
 /// that is not valid UTF-8 writes `ref name is not valid UTF-8` and exits 1 before any scan or
 /// git call. A malformed line, a git failure, a failing rule set or an unsupported kind writes
-/// one `potluck-error <reason>` line and exits 1 (fail closed). Panics print nothing. Never
-/// returns `Err`, so main prints nothing extra.
+/// one `potluck-error <reason>` line and exits 1 (fail closed). A panic prints none of its own
+/// text and refuses as `potluck-error check failed`. Never returns `Err`, so main prints
+/// nothing extra.
 pub fn run_pre_receive() -> ExitCode {
     quiet_panics();
     let env = HookEnv::from_env();
     // A failed stderr write means git's end of the pipe is gone; the exit code still refuses.
     let mut err = std::io::stderr().lock();
-    match check(&env) {
+    match guarded(|| check(&env)) {
         Ok(rejections) if rejections.is_empty() => ExitCode::SUCCESS,
         Ok(rejections) => {
             let _ = report(&rejections, &mut err);
@@ -271,6 +272,15 @@ enum Refusal {
     Error(String),
 }
 
+/// Runs `check`, turning a panic into a refusal with a fixed reason so the pusher still reads
+/// why the push was declined.
+fn guarded(
+    check: impl FnOnce() -> Result<Vec<scan::Rejection>, Refusal>,
+) -> Result<Vec<scan::Rejection>, Refusal> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+        .unwrap_or_else(|_| Err(Refusal::Error("check failed".to_owned())))
+}
+
 /// Parses stdin, refuses any non-UTF-8 ref name, then scans.
 fn check(env: &HookEnv) -> Result<Vec<scan::Rejection>, Refusal> {
     // Bytes, not text: a ref name need not be UTF-8, and every non-empty line is still parsed.
@@ -321,6 +331,15 @@ mod tests {
             path.as_bytes(),
             Finding::new(code, rule, path),
         )
+    }
+
+    // A panic anywhere in the check must still end in a line the pusher can read.
+    #[test]
+    fn a_panic_in_the_check_becomes_a_refusal_with_a_fixed_reason() {
+        quiet_panics();
+        let refusal = guarded(|| panic!("secret detail")).err().unwrap();
+        assert!(matches!(&refusal, Refusal::Error(reason) if reason == "check failed"));
+        assert!(guarded(|| Ok(Vec::new())).is_ok());
     }
 
     #[test]

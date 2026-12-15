@@ -81,6 +81,8 @@ pub enum Reply {
     Status(u16),
     Redirect(String),
     Slow(Duration, Vec<u8>),
+    /// The first body once, then the second for every later request.
+    Then(Vec<u8>, Vec<u8>),
 }
 
 #[derive(Default)]
@@ -171,11 +173,15 @@ async fn reply(
                 .map(str::to_owned);
             served.query = uri.query().map(str::to_owned);
         }
-        served.replies.get(&file).cloned()
+        let reply = served.replies.get(&file).cloned();
+        if let Some(Reply::Then(_, after)) = &reply {
+            served.replies.insert(file, Reply::Body(after.clone()));
+        }
+        reply
     };
     match reply {
         None => StatusCode::NOT_FOUND.into_response(),
-        Some(Reply::Body(body)) => body.into_response(),
+        Some(Reply::Body(body) | Reply::Then(body, _)) => body.into_response(),
         Some(Reply::Status(code)) => StatusCode::from_u16(code).expect("status").into_response(),
         Some(Reply::Redirect(to)) => (StatusCode::FOUND, [(header::LOCATION, to)]).into_response(),
         Some(Reply::Slow(delay, body)) => {

@@ -108,7 +108,7 @@ impl PushContext {
         self
     }
 
-    /// The override id the hook was given, if any.
+    /// Sets the armed override this push may claim; the route sets None when the claim fails.
     #[must_use]
     pub fn override_id(mut self, id: Option<i64>) -> Self {
         self.override_id = id;
@@ -125,7 +125,7 @@ impl PushContext {
         &self.pusher
     }
 
-    /// The override id the hook was given, if any.
+    /// The armed override this push may claim, or None once the route failed to claim it.
     pub fn armed_override(&self) -> Option<i64> {
         self.override_id
     }

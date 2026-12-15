@@ -130,7 +130,12 @@ async fn rpc(
                 access = access.with_push(scanned);
             }
             Err(err) => {
-                tracing::warn!(workspace_id, override_id = id, error = %err, "override claim failed; this push is scanned");
+                tracing::warn!(
+                    workspace_id,
+                    override_id = id,
+                    error = %err,
+                    "override claim failed; this push is scanned"
+                );
                 access = access.with_push(scanned);
             }
         }

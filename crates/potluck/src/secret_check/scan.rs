@@ -212,6 +212,11 @@ pub fn scan_with(
     let kind = GuardedRules(rules);
     let role = kind_role(env.role());
     let peels = Peels::ask(git, updates)?;
+    let new_tags = if env.is_import() {
+        NewTags::default()
+    } else {
+        NewTags::ask(git, updates, &peels)?
+    };
     // Passes 0 to 5 are path rule, content, message, tip, format and ref protection, so the
     // final sort groups each ref's hits by pass in entry order, then in `check`'s order.
     let mut hits: Vec<(HitKey, Rejection)> = Vec::new();
@@ -228,11 +233,7 @@ pub fn scan_with(
             continue;
         }
         let (target, object) = peels.get(update.new())?;
-        let tags = if env.is_import() {
-            Vec::new()
-        } else {
-            git.new_tags(update.new(), &seen)?
-        };
+        let tags = new_tags.chain(update.new())?;
         let (entries, fresh, commits) = match object {
             ObjectType::Commit if !env.is_import() => {
                 // Commits shared with an earlier ref are listed once, under that ref; a blob
@@ -778,6 +779,59 @@ impl Peels {
                 detail: "no peel for a pushed tip".to_owned(),
             })),
         }
+    }
+}
+
+/// Every annotated tag new to the repository behind the push's annotated tips, and each one's
+/// target, asked of git once per push. A ref's new tags are the prefix of its tag chain that
+/// lies in the set, which is what a per-ref `new_tags` lists, in the same order.
+#[derive(Default)]
+struct NewTags {
+    set: HashSet<Sha>,
+    targets: HashMap<Sha, Sha>,
+}
+
+impl NewTags {
+    /// Asks only for tips that peel to another object; a tip that is not a tag has no new tags.
+    fn ask(git: &Git, updates: &[RefUpdate], peels: &Peels) -> Result<NewTags, ScanError> {
+        let mut tips: Vec<Sha> = Vec::new();
+        let mut distinct: HashSet<&Sha> = HashSet::new();
+        for update in updates.iter().filter(|u| !u.is_delete()) {
+            if let Some(Ok((target, _))) = peels.0.get(update.new())
+                && target != update.new()
+                && distinct.insert(update.new())
+            {
+                tips.push(update.new().clone());
+            }
+        }
+        let set = git.new_tag_set(&tips)?;
+        let names: Vec<Sha> = set.iter().cloned().collect();
+        let targets = git.tag_targets(&names)?;
+        Ok(NewTags { set, targets })
+    }
+
+    /// The new tags from `tip` down its chain, tip first. The walk is bounded by the set's size,
+    /// so a broken answer fails closed instead of looping.
+    fn chain(&self, tip: &Sha) -> Result<Vec<Sha>, ScanError> {
+        let broken = |detail: &str| {
+            ScanError::Git(GitCmdError::Output {
+                subcommand: "cat-file",
+                detail: detail.to_owned(),
+            })
+        };
+        let mut chain = Vec::new();
+        let mut at = tip;
+        while self.set.contains(at) {
+            if chain.len() == self.set.len() {
+                return Err(broken("tag chain loops"));
+            }
+            chain.push(at.clone());
+            at = self
+                .targets
+                .get(at)
+                .ok_or_else(|| broken("no target for a new tag"))?;
+        }
+        Ok(chain)
     }
 }
 

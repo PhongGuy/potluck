@@ -135,3 +135,139 @@ fn the_peels_of_a_push_are_one_cat_file_call() {
         spawns(&log)
     );
 }
+
+#[test]
+fn new_tag_set_and_targets_match_new_tags_per_tip() {
+    let s = Scratch::new();
+    s.write("a.txt", b"a\n");
+    let c = s.commit("c");
+    s.publish("main");
+    let known = s.tag("known", &c);
+    s.bare_git(&[
+        "fetch",
+        "-q",
+        "--no-tags",
+        s.work.to_str().unwrap(),
+        "+refs/tags/known:refs/tags/known",
+    ]);
+    let on_known = s.tag("onknown", &known);
+    let inner = s.tag("inner", &c);
+    let outer = s.tag("outer", &inner);
+    // An over-cap message cannot travel in argv, so it goes through a file.
+    let body = s.dir.path().join("big-tag-message");
+    std::fs::write(&body, "m".repeat(1024 * 1024 + 10)).unwrap();
+    s.git(
+        Some(&s.work),
+        &["tag", "-a", "-F", body.to_str().unwrap(), "big", &c],
+    );
+    let big = s.work_git(&["rev-parse", "refs/tags/big"]);
+    let blob_tag = s.tag("blobtag", &s.blob("HEAD", "a.txt"));
+    for t in ["onknown", "outer", "big", "blobtag"] {
+        s.stage(&format!("refs/tags/{t}"));
+    }
+    let plain = git_for(&s);
+    let tips = [
+        sha(&outer),
+        sha(&on_known),
+        sha(&big),
+        sha(&blob_tag),
+        sha(&c),
+    ];
+    let mut union = std::collections::HashSet::new();
+    for tip in &tips {
+        union.extend(plain.new_tags(tip, &[]).unwrap());
+    }
+    let log = s.dir.path().join("spawns.log");
+    let git = counting_git(&s, &log);
+    let set = git.new_tag_set(&tips).unwrap();
+    assert_eq!(set, union);
+    assert!(
+        !set.contains(&sha(&known)),
+        "a tag the server has is not new"
+    );
+    let names: Vec<Sha> = set.iter().cloned().collect();
+    let targets = git.tag_targets(&names).unwrap();
+    assert_eq!(targets.get(&sha(&outer)), Some(&sha(&inner)));
+    assert_eq!(targets.get(&sha(&inner)), Some(&sha(&c)));
+    assert_eq!(targets.get(&sha(&on_known)), Some(&sha(&known)));
+    assert_eq!(
+        targets.get(&sha(&big)),
+        Some(&sha(&c)),
+        "an over-cap tag still names its target"
+    );
+    assert_eq!(spawns(&log).len(), 2, "{:?}", spawns(&log));
+    assert!(git.new_tag_set(&[]).unwrap().is_empty());
+    assert!(git.tag_targets(&[]).unwrap().is_empty());
+    assert_eq!(spawns(&log).len(), 2, "empty input runs no git");
+    let err = git.tag_targets(&[sha(&c)]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GitCmdError::Output {
+                subcommand: "cat-file",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn the_new_tags_of_a_push_are_one_rev_list_call_and_keep_their_order() {
+    let s = Scratch::new();
+    s.write("README", b"r\n");
+    let c = s.commit("c");
+    s.publish("main");
+    let aws = String::from_utf8_lossy(include_bytes!(
+        "fixtures/secret-check/bad/aws-access-key.txt"
+    ))
+    .trim()
+    .to_owned();
+    let plk = String::from_utf8_lossy(include_bytes!(
+        "fixtures/secret-check/bad/potluck-token.txt"
+    ))
+    .trim()
+    .to_owned();
+    let inner = s.tag_message("inner", &c, &format!("inner\n\n{plk}"));
+    let outer = s.tag_message("outer", &inner, &format!("outer\n\n{aws}"));
+    let mut updates = vec![
+        created(&outer, "refs/tags/outer"),
+        created(&inner, "refs/tags/inner"),
+    ];
+    s.stage("refs/tags/outer");
+    for i in 0..10 {
+        let name = format!("a{i}");
+        let t = s.tag(&name, &c);
+        s.stage(&format!("refs/tags/{name}"));
+        updates.push(created(&t, &format!("refs/tags/{name}")));
+        updates.push(created(&c, &format!("refs/tags/l{i}")));
+    }
+    let log = s.dir.path().join("spawns.log");
+    let found = scan(
+        &HookEnv::new(None, false, None),
+        &updates,
+        &counting_git(&s, &log),
+    )
+    .unwrap();
+    let rows: Vec<String> = found
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {} {}",
+                String::from_utf8_lossy(r.ref_name()),
+                String::from_utf8_lossy(r.path()),
+                r.finding().rule()
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        ["refs/tags/outer / aws", "refs/tags/outer / potluck"],
+        "the chain's order, under the first ref"
+    );
+    let tag_walks = spawns(&log)
+        .iter()
+        .filter(|l| l.contains("--filter=object:type=tag"))
+        .count();
+    assert_eq!(tag_walks, 1, "{:?}", spawns(&log));
+}

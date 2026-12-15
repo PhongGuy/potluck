@@ -353,6 +353,44 @@ impl Git {
         )
     }
 
+    /// `rev-list --objects --filter=object:type=tag --filter-provided-objects --stdin --not
+    /// --all` with `tips` on stdin: every annotated tag new to the repository reachable from any
+    /// tip through tag chains, tips included. Empty input runs no git.
+    pub fn new_tag_set(&self, tips: &[Sha]) -> Result<HashSet<Sha>, GitCmdError> {
+        const SUB: &str = "rev-list";
+        if tips.is_empty() {
+            return Ok(HashSet::new());
+        }
+        // Names read from stdin stay positive; only `--all` is negated.
+        let args = [
+            "--objects",
+            "--filter=object:type=tag",
+            "--filter-provided-objects",
+            "--stdin",
+            "--not",
+            "--all",
+        ]
+        .map(OsStr::new);
+        let out = self.run(SUB, &args, Some(name_lines(tips)))?;
+        Ok(first_tokens(SUB, &out)?.into_iter().collect())
+    }
+
+    /// `cat-file --batch` once over `tags`: each tag's `object` header. Reads any tag size but
+    /// holds at most its header line, never an over-cap message. A missing name, a non-tag or a
+    /// tag whose first header is not `object <sha>` is `GitCmdError::Output`. Empty input runs
+    /// no git.
+    pub fn tag_targets(&self, tags: &[Sha]) -> Result<HashMap<Sha, Sha>, GitCmdError> {
+        let mut targets = HashMap::with_capacity(tags.len());
+        self.batch_stream(tags, |reader, tag| {
+            let Some(target) = read_tag_target(reader, tag)? else {
+                return Ok(false);
+            };
+            targets.insert(tag.clone(), target);
+            Ok(true)
+        })?;
+        Ok(targets)
+    }
+
     /// `diff-tree -r -m --root -z --stdin` over `commits`: each path a commit adds or changes
     /// against each of its parents (a root commit's whole tree), statuses `A`, `M`, `T`;
     /// deletions and mode-160000 entries left out; deduplicated by (path, sha) in first-seen
@@ -569,6 +607,32 @@ impl Git {
         keep: Keep,
         mut f: impl FnMut(&Sha, &[u8]),
     ) -> Result<(), GitCmdError> {
+        let mut header = Vec::new();
+        let mut body = Vec::new();
+        // One reply per name, in order: a header, then for a found object exactly `size`
+        // bytes and a newline. A body `keep` does not admit is read into the sink, never kept.
+        self.batch_stream(shas, |reader, sha| {
+            header.clear();
+            match read_reply(reader, sha, keep, &mut header, &mut body)? {
+                Reply::Kept => f(sha, &body),
+                Reply::Skipped => {}
+                Reply::Eof => return Ok(false),
+            }
+            Ok(true)
+        })
+    }
+
+    /// Runs `cat-file --batch` over `shas` and calls `read` once per name, in order, to consume
+    /// that name's reply; `read` answers `false` when stdout ended before the reply. An early end
+    /// or a `read` error stops git and fails the call. Empty input runs no git.
+    fn batch_stream(
+        &self,
+        shas: &[Sha],
+        mut read: impl FnMut(
+            &mut BufReader<std::process::ChildStdout>,
+            &Sha,
+        ) -> Result<bool, GitCmdError>,
+    ) -> Result<(), GitCmdError> {
         const SUB: &str = "cat-file";
         if shas.is_empty() {
             return Ok(());
@@ -582,16 +646,10 @@ impl Git {
             });
         };
         let mut reader = BufReader::new(stdout);
-        let mut header = Vec::new();
-        let mut body = Vec::new();
-        // One reply per name, in order: a header, then for a found object exactly `size`
-        // bytes and a newline. A body `keep` does not admit is read into the sink, never kept.
         for sha in shas {
-            header.clear();
-            match read_reply(&mut reader, sha, keep, &mut header, &mut body) {
-                Ok(Reply::Kept) => f(sha, &body),
-                Ok(Reply::Skipped) => {}
-                Ok(Reply::Eof) => {
+            match read(&mut reader, sha) {
+                Ok(true) => {}
+                Ok(false) => {
                     drop(reader);
                     // git quitting early usually means it failed; prefer its own reason.
                     running.finish()?;
@@ -628,19 +686,7 @@ impl Git {
         args.push(OsStr::new("--all"));
         args.extend(exclude.iter().map(|s| OsStr::new(s.as_str())));
         let out = self.run(SUB, &args, None)?;
-        out.split(|&b| b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                let name = line.split(|&b| b == b' ').next().unwrap_or_default();
-                std::str::from_utf8(name)
-                    .ok()
-                    .and_then(|hex| Sha::parse(hex).ok())
-                    .ok_or_else(|| GitCmdError::Output {
-                        subcommand: SUB,
-                        detail: format!("{:?}", String::from_utf8_lossy(line)),
-                    })
-            })
-            .collect()
+        first_tokens(SUB, &out)
     }
 
     /// Starts `git <args>` with stdin, stdout and stderr piped, feeding `input` from its own
@@ -747,6 +793,21 @@ fn peel_line(line: &str) -> Result<(Sha, ObjectType), GitCmdError> {
     };
     let peeled = Sha::parse(name).map_err(|_| unexpected())?;
     Ok((peeled, kind))
+}
+
+/// The object name opening each non-empty `rev-list` line: with `--objects` a line may carry a
+/// path after the name, in any bytes. A line without a valid name is `GitCmdError::Output`.
+fn first_tokens(subcommand: &'static str, out: &[u8]) -> Result<Vec<Sha>, GitCmdError> {
+    out.split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let name = line.split(|&b| b == b' ').next().unwrap_or_default();
+            parse_sha(name).ok_or_else(|| GitCmdError::Output {
+                subcommand,
+                detail: format!("{:?}", String::from_utf8_lossy(line)),
+            })
+        })
+        .collect()
 }
 
 /// One name per line, for a `--stdin` or `--batch` git.
@@ -865,6 +926,61 @@ fn read_reply(
         return Err(unexpected("truncated object body"));
     }
     Ok(if kept { Reply::Kept } else { Reply::Skipped })
+}
+
+/// Reads the `cat-file --batch` reply for the tag `wanted` and returns the name on its first
+/// header line, `None` when stdout ended first. A tag's first header is always `object <sha>`,
+/// so only that line is bounded and held; the rest of the body goes to the sink.
+fn read_tag_target(reader: &mut impl BufRead, wanted: &Sha) -> Result<Option<Sha>, GitCmdError> {
+    const SUB: &str = "cat-file";
+    let io = |source| GitCmdError::Spawn {
+        subcommand: SUB,
+        source,
+    };
+    let unexpected = |detail: &str| GitCmdError::Output {
+        subcommand: SUB,
+        detail: detail.to_owned(),
+    };
+    let mut header = Vec::new();
+    if (&mut *reader)
+        .take(HEADER_MAX)
+        .read_until(b'\n', &mut header)
+        .map_err(io)?
+        == 0
+    {
+        return Ok(None);
+    }
+    let Some(line) = header.strip_suffix(b"\n") else {
+        return Err(unexpected("unreadable batch header"));
+    };
+    let size = match parse_header(line) {
+        Some(Header::Found { sha, kind, size }) if sha == *wanted && kind == b"tag" => size,
+        Some(Header::Found { sha, .. }) if sha == *wanted => {
+            return Err(unexpected("not a tag"));
+        }
+        Some(Header::Missing { name }) if name == wanted.as_str().as_bytes() => {
+            return Err(unexpected("missing tag"));
+        }
+        Some(_) => return Err(unexpected("batch reply for another object")),
+        None => return Err(unexpected("unreadable batch header")),
+    };
+    let mut body = reader.take(size);
+    let mut first = Vec::new();
+    let held = (&mut body)
+        .take(HEADER_MAX)
+        .read_until(b'\n', &mut first)
+        .map_err(io)? as u64;
+    let target = first
+        .strip_suffix(b"\n")
+        .and_then(|l| l.strip_prefix(b"object "))
+        .and_then(parse_sha)
+        .ok_or_else(|| unexpected("tag without an object header"))?;
+    let rest = std::io::copy(&mut body, &mut std::io::sink()).map_err(io)?;
+    let mut newline = [0u8; 1];
+    if held + rest != size || reader.read_exact(&mut newline).is_err() || newline != *b"\n" {
+        return Err(unexpected("truncated object body"));
+    }
+    Ok(Some(target))
 }
 
 /// A git child with its two helper threads and, under a run limit, its watchdog; `finish`

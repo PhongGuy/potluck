@@ -19,12 +19,17 @@ use crate::git::push::list_refs;
 use crate::slug::Slug;
 use crate::unicode::inert_chain;
 
+// Streams one account may hold open at once, and how soon a refused client should ask again.
+const MAX_STREAMS_PER_USER: usize = 32;
+const STREAM_RETRY_SECS: u64 = 5;
+
 // Auth judges expiry on the wall clock, the timer is monotonic: close just past the instant.
 const EXPIRY_MARGIN: Duration = Duration::from_millis(50);
 
 /// `GET /workspaces/{team}/{ws}/events` (read; a user, so `System` is 403): `retry: 2000`, then
 /// one `ref` event per branch as the repository stands, then one per moved ref as pushes land,
-/// with the keep-alive comment every 15 s. Ends when the server closes it, when the token that
+/// with the keep-alive comment every 15 s. An account already holding 32 streams gets 429 with
+/// `Retry-After: 5`. Ends when the server closes it, when the token that
 /// opened it expires, or when the client lags.
 /// Access is re-checked once subscribed, so a grant lost meanwhile gets 401 or 404, not a stream.
 pub(super) async fn stream(
@@ -39,9 +44,15 @@ pub(super) async fn stream(
         return Err(ApiError::internal("events could not be opened").into());
     };
     // Subscribe before the snapshot so a push landing in between still arrives live.
-    let mut subscription = state
-        .notices()
-        .subscribe(ws.id(), user.user().id(), user.token_id());
+    let opened = state.notices().subscribe_within(
+        MAX_STREAMS_PER_USER,
+        ws.id(),
+        user.user().id(),
+        user.token_id(),
+    );
+    let Some(mut subscription) = opened else {
+        return Err(ApiError::rate_limited(STREAM_RETRY_SECS).into());
+    };
     let repos = state.git().repos();
     let refs = list_refs(repos, &repos.path(&team_slug, &slug))
         .await

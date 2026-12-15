@@ -125,7 +125,30 @@ impl Notices {
 
     /// Opens a stream on `workspace_id` for `user_id`, authenticated by `token_id`.
     pub fn subscribe(&self, workspace_id: i64, user_id: i64, token_id: i64) -> Subscription {
-        let mut reg = lock(&self.inner);
+        self.register(lock(&self.inner), workspace_id, user_id, token_id)
+    }
+
+    /// `subscribe`, unless `user_id` already holds `cap` streams: then `None`. Counted and
+    /// opened under one lock, so concurrent opens cannot pass the cap together.
+    pub fn subscribe_within(
+        &self,
+        cap: usize,
+        workspace_id: i64,
+        user_id: i64,
+        token_id: i64,
+    ) -> Option<Subscription> {
+        let reg = lock(&self.inner);
+        let held = reg.streams.iter().filter(|s| s.user_id == user_id).count();
+        (held < cap).then(|| self.register(reg, workspace_id, user_id, token_id))
+    }
+
+    fn register(
+        &self,
+        mut reg: MutexGuard<'_, Registry>,
+        workspace_id: i64,
+        user_id: i64,
+        token_id: i64,
+    ) -> Subscription {
         let id = reg.next_id;
         reg.next_id += 1;
         // After shutdown the stream gets a standalone receiver whose sender is already gone, so

@@ -200,7 +200,30 @@ impl Db {
         reply_rx.await.map_err(|_| DbError::Closed)?
     }
 
-    /// Jobs sent by `call` that have not started running yet.
+    /// Queues `f` on the database thread without waiting for it; `Err(Closed)` when the
+    /// thread is gone. The job's own error has no caller to reach, so it is logged at debug.
+    pub(crate) fn submit<F>(&self, f: F) -> Result<(), DbError>
+    where
+        F: FnOnce(&mut Connection) -> Result<(), DbError> + Send + 'static,
+    {
+        let queued = Queued::new(&self.inner.depth);
+        let job: Job = Box::new(move |conn| {
+            drop(queued);
+            if let Err(err) = f(conn) {
+                tracing::debug!(error = %err, "a queued database job failed");
+            }
+        });
+        self.inner
+            .tx
+            .lock()
+            .map_err(|_| DbError::Closed)?
+            .as_ref()
+            .ok_or(DbError::Closed)?
+            .send(job)
+            .map_err(|_| DbError::Closed)
+    }
+
+    /// Jobs sent by `call` or `submit` that have not started running yet.
     pub(crate) fn queue_depth(&self) -> u64 {
         self.inner.depth.load(Ordering::Relaxed)
     }

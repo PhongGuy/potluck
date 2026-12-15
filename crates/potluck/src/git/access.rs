@@ -39,6 +39,13 @@ impl Access {
         self
     }
 
+    /// Drops every hook variable named `key`.
+    #[must_use]
+    pub fn without_hook_env(mut self, key: &str) -> Self {
+        self.hook_env.retain(|(k, _)| k != key);
+        self
+    }
+
     /// The granted role.
     pub fn role(&self) -> Role {
         self.role
@@ -101,7 +108,7 @@ impl PushContext {
         self
     }
 
-    /// The override id the hook was given, if any.
+    /// Sets the armed override this push may claim; the route sets None when the claim fails.
     #[must_use]
     pub fn override_id(mut self, id: Option<i64>) -> Self {
         self.override_id = id;
@@ -118,7 +125,7 @@ impl PushContext {
         &self.pusher
     }
 
-    /// The override id the hook was given, if any.
+    /// The armed override this push may claim, or None once the route failed to claim it.
     pub fn armed_override(&self) -> Option<i64> {
         self.override_id
     }
@@ -169,8 +176,8 @@ impl GitAccess for DenyAll {
 /// none is the same 404), and the hook environment, in this order: `POTLUCK_KIND` (the workspace's
 /// kind), `POTLUCK_DEFAULT_BRANCH` (its default branch), `POTLUCK_ROLE` (that role),
 /// `POTLUCK_PUSHER` (username), `POTLUCK_PUSHER_TOKEN` (the token's row id), `POTLUCK_IMPORT=1`
-/// only while the import state is set, `POTLUCK_OVERRIDE=<id>` only when an override is armed
-/// for the pusher.
+/// only while the import state is set. An override armed for the pusher is only named in the
+/// push context: the git route claims it and gives the hook `POTLUCK_OVERRIDE` itself.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct DbAccess {
@@ -221,10 +228,7 @@ impl GitAccess for DbAccess {
                 .db
                 .armed_override(record.id(), user.user().id())
                 .await?;
-            if let Some(id) = armed {
-                access = access.with_hook_env("POTLUCK_OVERRIDE", &id.to_string());
-            }
-            // The same values the hook was given, so bookkeeping consumes exactly that override.
+            // The override is a candidate here; the route hands it to the hook only once claimed.
             let push = PushContext::new(record.id(), user.user().username())
                 .override_id(armed)
                 .kind(record.kind())

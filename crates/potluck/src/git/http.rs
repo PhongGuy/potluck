@@ -16,9 +16,9 @@ use axum::routing::{get, post};
 use crate::api::AppState;
 use crate::api::credential::credential_from_headers;
 use crate::api::error::{ApiError, ApiResult};
+use crate::db::overrides::OverrideClaim;
 use crate::git::access::{Access, PushContext};
-use crate::git::engine::PushObserver;
-use crate::git::push::RefMove;
+use crate::git::engine::{Moves, PushObserver};
 use crate::git::report::HookReport;
 use crate::git::{GitError, Service};
 use crate::metrics::PushOutcome;
@@ -107,12 +107,49 @@ async fn rpc(
                 .map_err(|_| ApiError::invalid_request("unsupported Content-Encoding"))?,
         ),
     };
-    // Only a receive-pack the resolver tied to a workspace is watched; everything else is served
-    // without bookkeeping.
-    let on_push = match (service, access.push()) {
-        (Service::ReceivePack, Some(ctx)) => {
-            Some(observer(state, ctx.clone(), repo.clone(), access.role()))
+    // The hook sees an override only once this push holds the claim on it, so two pushes cannot
+    // both skip the check under one override; a push that loses the claim is scanned.
+    let mut access = access.without_hook_env("POTLUCK_OVERRIDE");
+    let mut claim = None;
+    if let (Service::ReceivePack, Some(ctx)) = (service, access.push())
+        && let Some(id) = ctx.armed_override()
+    {
+        let workspace_id = ctx.workspace_id();
+        let scanned = ctx.clone().override_id(None);
+        match state.db().claim_override(workspace_id, id).await {
+            Ok(Some(held)) => {
+                access = access.with_hook_env("POTLUCK_OVERRIDE", &id.to_string());
+                claim = Some(held);
+            }
+            Ok(None) => {
+                tracing::info!(
+                    workspace_id,
+                    override_id = id,
+                    "override in use; this push is scanned"
+                );
+                access = access.with_push(scanned);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id,
+                    override_id = id,
+                    error = %err,
+                    "override claim failed; this push is scanned"
+                );
+                access = access.with_push(scanned);
+            }
         }
+    }
+    // Only a receive-pack the resolver tied to a workspace is watched; everything else is served
+    // without bookkeeping. The claim rides in the observer, so dropping it uncalled releases it.
+    let on_push = match (service, access.push()) {
+        (Service::ReceivePack, Some(ctx)) => Some(observer(
+            state,
+            ctx.clone(),
+            repo.clone(),
+            access.role(),
+            claim,
+        )),
         _ => None,
     };
     let out = state
@@ -132,10 +169,49 @@ async fn rpc(
 
 /// Counts the push and its refusals, then hands its confirmed moves to the bookkeeping and the
 /// admin re-check of `repo`. It runs on the reaper task, so both are spawned rather than awaited.
-fn observer(state: &AppState, ctx: PushContext, repo: PathBuf, role: Role) -> PushObserver {
+fn observer(
+    state: &AppState,
+    ctx: PushContext,
+    repo: PathBuf,
+    role: Role,
+    claim: Option<OverrideClaim>,
+) -> PushObserver {
     let state = state.clone();
     let tasks = state.git().tasks().clone();
-    Box::new(move |moves: Vec<RefMove>, report: HookReport| {
+    Box::new(move |moves: Moves, report: HookReport| {
+        // An outcome that cannot be read may have moved refs, so a claimed override is used up
+        // rather than handed back for a second push to skip the check with.
+        let Moves::Known(moves) = moves else {
+            if let Some(claim) = claim {
+                let id = claim.keep();
+                let (workspace_id, pusher) = (ctx.workspace_id(), ctx.pusher().to_owned());
+                tracing::warn!(
+                    workspace_id,
+                    %pusher,
+                    override_id = id,
+                    "push outcome unknown; override used up"
+                );
+                tasks.spawn(async move {
+                    let used = state.db().consume_unknown(workspace_id, id, &pusher).await;
+                    if let Err(err) = used {
+                        tracing::error!(
+                            workspace_id,
+                            override_id = id,
+                            error = %err,
+                            "could not use up the override of an unknown push"
+                        );
+                    }
+                });
+            }
+            return;
+        };
+        // A push that moved refs used the override up, so its claim is kept for the record to
+        // consume; a push that moved nothing (a hook refusal included) hands it back on drop.
+        if !moves.is_empty()
+            && let Some(claim) = claim
+        {
+            claim.keep();
+        }
         // A refused push counts once plus once per rule; a push with no report and no moves
         // (nothing changed, or the report was lost) counts as neither.
         let metrics = state.metrics();

@@ -313,7 +313,8 @@ impl Db {
         .await
     }
 
-    /// The lowest id of an armed (unconsumed) override for `for_user_id` on the workspace.
+    /// The lowest id of an armed (unconsumed) override for `for_user_id` on the workspace that
+    /// no push holds.
     pub async fn armed_override(
         &self,
         workspace_id: i64,
@@ -324,7 +325,7 @@ impl Db {
                 .query_row(
                     "SELECT id FROM overrides \
                      WHERE workspace_id = ?1 AND for_user_id = ?2 AND consumed_at IS NULL \
-                     ORDER BY id LIMIT 1",
+                     AND claimed_at IS NULL ORDER BY id LIMIT 1",
                     [workspace_id, for_user_id],
                     |row| row.get(0),
                 )

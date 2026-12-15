@@ -74,6 +74,7 @@ mod oidc_redeem;
 mod oidc_settings;
 mod oidc_start;
 mod oidc_store;
+mod override_claims;
 mod overrides;
 mod panic_hook;
 mod password;

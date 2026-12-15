@@ -65,11 +65,19 @@ impl Default for GitLimits {
     }
 }
 
-/// Told the moves of one receive-pack, once, after git exits with any status: the command list
-/// against the refs before git started and as they stand after it exited (`moved`), an empty
-/// list when nothing moved, with the hook's refusal report (the default when there was no report
-/// file). Not called only when the refs cannot be read (logged at error).
-pub(crate) type PushObserver = Box<dyn FnOnce(Vec<RefMove>, HookReport) + Send + 'static>;
+/// What one receive-pack moved, as the reaper could read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Moves {
+    /// The command list against the refs before git started and as they stand after it exited
+    /// (`moved`), empty when nothing moved.
+    Known(Vec<RefMove>),
+    /// The refs could not be listed after git exited.
+    Unknown,
+}
+
+/// Told once per receive-pack whose git was spawned, after git exits with any status: the moves
+/// and the hook's refusal report (the default when there was no report file).
+pub(crate) type PushObserver = Box<dyn FnOnce(Moves, HookReport) + Send + 'static>;
 
 /// Spawns git for the smart HTTP routes within the configured limits.
 #[derive(Debug)]
@@ -367,6 +375,10 @@ impl GitEngine {
             if let Some(writer) = writer {
                 writer.leave(true).await;
             }
+            // git ran, so refs may have moved: the observer hears it as unknown, failing closed.
+            if let Some((on_push, _before)) = watch {
+                on_push(Moves::Unknown, HookReport::default());
+            }
             return Err(GitError::Spawn(std::io::Error::other("git has no stdout")));
         };
         let stderr = child.stderr.take();
@@ -422,11 +434,14 @@ impl GitEngine {
             if let Some((on_push, before)) = watch {
                 let report = read_report(report_file).await;
                 match list_refs(&repos, &repo_path).await {
-                    Ok(after) => on_push(moved(&commands, &before, &after), report),
-                    Err(err) => tracing::error!(
-                        error = %inert_chain(&err),
-                        "cannot list refs after a push"
-                    ),
+                    Ok(after) => on_push(Moves::Known(moved(&commands, &before, &after)), report),
+                    Err(err) => {
+                        tracing::error!(
+                            error = %inert_chain(&err),
+                            "cannot list refs after a push"
+                        );
+                        on_push(Moves::Unknown, report);
+                    }
                 }
             }
         });
@@ -1533,7 +1548,7 @@ mod tests {
         (body, tip)
     }
 
-    /// An observer and the receiver its moves arrive on.
+    /// An observer and the receiver its known moves arrive on; unknown moves drop the sender.
     fn observer() -> (
         PushObserver,
         tokio::sync::oneshot::Receiver<Vec<crate::git::push::RefMove>>,
@@ -1541,7 +1556,9 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (
             Box::new(move |moves, _report| {
-                let _ = tx.send(moves);
+                if let Moves::Known(moves) = moves {
+                    let _ = tx.send(moves);
+                }
             }),
             rx,
         )
@@ -1559,7 +1576,9 @@ mod tests {
         let (body, _tip) = push_body(dir.path());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let on_push: PushObserver = Box::new(move |moves, report| {
-            let _ = tx.send((moves, report));
+            if let Moves::Known(moves) = moves {
+                let _ = tx.send((moves, report));
+            }
         });
         let out = engine
             .rpc(
@@ -1634,7 +1653,9 @@ mod tests {
         let (body, _tip) = push_body(dir.path());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let on_push: PushObserver = Box::new(move |moves, report| {
-            let _ = tx.send((moves, report));
+            if let Moves::Known(moves) = moves {
+                let _ = tx.send((moves, report));
+            }
         });
         let out = engine
             .rpc(
@@ -2177,6 +2198,46 @@ mod tests {
         for pid in [read_pid(&hook_pid), read_pid(&list_pid)] {
             assert!(eventually(5, || is_dead(pid)).await, "{pid} was killed");
         }
+    }
+
+    #[tokio::test]
+    async fn a_ref_listing_that_fails_after_git_reports_unknown_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("listings");
+        let wrapper = dir.path().join("listing-fails-git");
+        // The first listing is the baseline before receive-pack; the second, in the reaper, fails.
+        write_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = for-each-ref ]; then\n    echo >> '{calls}'\n    [ $(($(wc -l < '{calls}'))) -ge 2 ] && exit 1\n    break\n  fi\ndone\nexec git \"$@\"\n",
+                calls = calls.display()
+            ),
+            0o755,
+        );
+        let (engine, repo) = engine_with_git(dir.path(), GitLimits::default(), wrapper).await;
+        let (body, _tip) = push_body(dir.path());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let on_push: PushObserver = Box::new(move |moves, _report| {
+            let _ = tx.send(moves);
+        });
+        let out = engine
+            .rpc(
+                Service::ReceivePack,
+                &repo,
+                false,
+                None,
+                &[],
+                Body::from(body),
+                Some(on_push),
+            )
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(30), collect(out)).await;
+        let moves = tokio::time::timeout(Duration::from_secs(30), rx)
+            .await
+            .expect("the observer is called")
+            .expect("not dropped");
+        assert_eq!(moves, Moves::Unknown);
     }
 
     #[test]

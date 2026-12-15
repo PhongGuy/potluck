@@ -98,8 +98,8 @@ pub(super) async fn arm(
     Ok((StatusCode::CREATED, Json(OverrideJson::from(&record))))
 }
 
-/// `DELETE W/overrides/{id}` (admin): 204 for an armed override, 409 for a consumed one, 404 for
-/// a missing or non-numeric id.
+/// `DELETE W/overrides/{id}` (admin): 204 for an armed override, 409 for a consumed one or one a
+/// push in flight holds, 404 for a missing or non-numeric id.
 pub(super) async fn disarm(
     State(state): State<AppState>,
     auth: Authenticated,
@@ -135,6 +135,7 @@ pub(super) async fn disarm(
             Err(ApiError::conflict("a consumed override stays in the history").into())
         }
         Disarmed::Missing => Err(ApiError::not_found("no such override").into()),
+        Disarmed::InUse => Err(ApiError::conflict("in use by a push in flight; retry").into()),
     }
 }
 

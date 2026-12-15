@@ -12,6 +12,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0004_oidc_links.sql"),
     include_str!("migrations/0005_kind_shape.sql"),
     include_str!("migrations/0006_lookup_indexes.sql"),
+    include_str!("migrations/0007_override_claims.sql"),
 ];
 
 /// Applies the migrations past `PRAGMA user_version` in one transaction and sets
@@ -131,7 +132,7 @@ mod tests {
                 err,
                 DbError::SchemaTooNew {
                     found: 99,
-                    supported: 6
+                    supported: 7
                 }
             ),
             "got {err:?}"
@@ -143,7 +144,7 @@ mod tests {
         let mut c = conn();
         assert_eq!(
             migrate_with(&mut c, MIGRATIONS).unwrap(),
-            6,
+            7,
             "every shipped step applies cleanly"
         );
     }
@@ -162,7 +163,7 @@ mod tests {
                  (1, 'user', 7, 'admin'), (1, 'team', 7, 'admin');",
         )
         .unwrap();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 6);
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 7);
         let mut stmt = c
             .prepare("SELECT subject_kind, subject_id FROM grants ORDER BY 1, 2")
             .unwrap();
@@ -181,7 +182,7 @@ mod tests {
     #[test]
     fn version_3_adds_the_audit_table_with_its_actor_check() {
         let mut c = conn();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 6);
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 7);
         c.execute(
             "INSERT INTO audit (at, action, actor_kind) VALUES ('2026-01-01T00:00:00Z', 'x.y', 'system')",
             [],
@@ -352,7 +353,7 @@ mod tests {
         let by_prefix = "SELECT id FROM tokens WHERE prefix = 'x'";
         let by_user = "SELECT team_id FROM team_members WHERE user_id = 1";
         assert!(plan(&c, by_prefix).starts_with("SCAN"), "before");
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 6);
+        assert_eq!(migrate_with(&mut c, &MIGRATIONS[..6]).unwrap(), 6);
         assert!(
             plan(&c, by_prefix).contains("INDEX tokens_prefix"),
             "{}",
@@ -363,6 +364,36 @@ mod tests {
             "{}",
             plan(&c, by_user)
         );
+    }
+
+    #[test]
+    fn version_7_adds_an_unset_claimed_at_to_overrides() {
+        let mut c = conn();
+        migrate_with(&mut c, &MIGRATIONS[..6]).unwrap();
+        c.execute_batch(
+            "INSERT INTO users (id, username, display_name, created_at) VALUES (1, 'bob', 'Bob', '2026-01-01T00:00:00Z');
+             INSERT INTO teams (id, slug, name) VALUES (1, 'core', 'Core');
+             INSERT INTO workspaces (id, team_id, slug, name, kind, default_branch, import_pending, created_at)
+                 VALUES (1, 1, 'api', 'API', 'apinata', 'main', 0, '2026-01-01T00:00:00Z');
+             INSERT INTO overrides (id, workspace_id, for_user_id, reason, armed_by, armed_at)
+                 VALUES (5, 1, 1, 'import', 'system', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 7);
+        let claimed: Option<String> = c
+            .query_row("SELECT claimed_at FROM overrides WHERE id = 5", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            claimed, None,
+            "an override armed before the upgrade starts unclaimed"
+        );
+        c.execute(
+            "UPDATE overrides SET claimed_at = '2026-01-02T00:00:00Z' WHERE id = 5",
+            [],
+        )
+        .unwrap();
     }
 
     #[test]

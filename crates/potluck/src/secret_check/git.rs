@@ -681,11 +681,18 @@ impl Git {
     ) -> Result<Vec<Sha>, GitCmdError> {
         const SUB: &str = "rev-list";
         let mut args: Vec<&OsStr> = flags.iter().map(OsStr::new).collect();
-        args.push(OsStr::new(tip.as_str()));
-        args.push(OsStr::new("--not"));
-        args.push(OsStr::new("--all"));
-        args.extend(exclude.iter().map(|s| OsStr::new(s.as_str())));
-        let out = self.run(SUB, &args, None)?;
+        args.extend(["--stdin", "--not", "--all"].map(OsStr::new));
+        // Names go on stdin so no exclusion list can pass ARG_MAX; stdin names ignore the
+        // command line's `--not`, so each exclusion carries its own `^`.
+        let mut input = Vec::with_capacity((exclude.len() + 1) * 66);
+        input.extend_from_slice(tip.as_str().as_bytes());
+        input.push(b'\n');
+        for sha in exclude {
+            input.push(b'^');
+            input.extend_from_slice(sha.as_str().as_bytes());
+            input.push(b'\n');
+        }
+        let out = self.run(SUB, &args, Some(input))?;
         first_tokens(SUB, &out)
     }
 

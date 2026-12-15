@@ -271,3 +271,117 @@ fn the_new_tags_of_a_push_are_one_rev_list_call_and_keep_their_order() {
         .count();
     assert_eq!(tag_walks, 1, "{:?}", spawns(&log));
 }
+
+#[test]
+fn branches_on_one_new_commit_walk_its_history_once() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    s.commit("seed");
+    s.publish("main");
+    s.write(
+        "creds.txt",
+        include_bytes!("fixtures/secret-check/bad/aws-access-key.txt"),
+    );
+    let tip = s.stage_commit("creds");
+    let updates: Vec<RefUpdate> = (0..30)
+        .map(|i| created(&tip, &format!("refs/heads/b{i}")))
+        .collect();
+    let log = s.dir.path().join("spawns.log");
+    let found = scan(
+        &HookEnv::new(None, false, None),
+        &updates,
+        &counting_git(&s, &log),
+    )
+    .unwrap();
+    let rows: Vec<String> = found
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {} {}",
+                String::from_utf8_lossy(r.ref_name()),
+                String::from_utf8_lossy(r.path()),
+                r.finding().rule()
+            )
+        })
+        .collect();
+    assert_eq!(rows, ["refs/heads/b0 creds.txt aws"]);
+    let walks = spawns(&log)
+        .iter()
+        .filter(|l| l.starts_with("rev-list"))
+        .count();
+    assert_eq!(
+        walks,
+        2,
+        "one new_commits and one new_objects: {:?}",
+        spawns(&log)
+    );
+}
+
+#[test]
+fn rev_list_takes_its_object_names_on_stdin() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    let root = s.commit("seed");
+    s.publish("main");
+    let mut updates = Vec::new();
+    for i in 0..5 {
+        s.write("n.txt", format!("{i}\n").as_bytes());
+        let c = s.commit(&format!("c{i}"));
+        s.git(Some(&s.work), &["branch", &format!("b{i}")]);
+        s.stage(&format!("b{i}"));
+        updates.push(created(&c, &format!("refs/heads/b{i}")));
+    }
+    let log = s.dir.path().join("spawns.log");
+    assert!(
+        scan(
+            &HookEnv::new(None, false, None),
+            &updates,
+            &counting_git(&s, &log)
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let hex =
+        |t: &str| (t.len() == 40 || t.len() == 64) && t.bytes().all(|b| b.is_ascii_hexdigit());
+    for line in spawns(&log).iter().filter(|l| l.starts_with("rev-list")) {
+        assert!(!line.split(' ').any(hex), "an object name in argv: {line}");
+    }
+    // An exclusion list far past ARG_MAX still runs, with the same answer.
+    let git = git_for(&s);
+    let tip = sha(&s.work_git(&["rev-parse", "HEAD"]));
+    let many = vec![sha(&root); 100_000];
+    assert_eq!(
+        git.new_commits(&tip, &many).unwrap(),
+        git.new_commits(&tip, &[sha(&root)]).unwrap()
+    );
+}
+
+#[test]
+fn an_import_lists_a_shared_tip_tree_once() {
+    let s = Scratch::new();
+    s.write(
+        "creds.txt",
+        include_bytes!("fixtures/secret-check/bad/aws-access-key.txt"),
+    );
+    let tip = s.stage_commit("creds");
+    let updates: Vec<RefUpdate> = (0..20)
+        .map(|i| created(&tip, &format!("refs/heads/b{i}")))
+        .collect();
+    let log = s.dir.path().join("spawns.log");
+    let found = scan(
+        &HookEnv::new(None, true, None),
+        &updates,
+        &counting_git(&s, &log),
+    )
+    .unwrap();
+    assert_eq!(found.len(), 1, "reported once, under b0");
+    assert_eq!(
+        String::from_utf8_lossy(found[0].ref_name()),
+        "refs/heads/b0"
+    );
+    let lists = spawns(&log)
+        .iter()
+        .filter(|l| l.starts_with("ls-tree"))
+        .count();
+    assert_eq!(lists, 1, "{:?}", spawns(&log));
+}

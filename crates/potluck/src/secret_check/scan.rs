@@ -222,6 +222,9 @@ pub fn scan_with(
     let mut hits: Vec<(HitKey, Rejection)> = Vec::new();
     let mut candidates: HashMap<Sha, Vec<(usize, usize, Vec<u8>)>> = HashMap::new();
     let mut seen: Vec<Sha> = Vec::new();
+    let mut seen_set: HashSet<Sha> = HashSet::new();
+    // An import may point many refs at one tip; its tree is listed once.
+    let mut trees: HashMap<Sha, Vec<Entry>> = HashMap::new();
     // A (blob, path) pair is content-checked once, under the first ref that brings it.
     let mut queued: HashSet<(Sha, Vec<u8>)> = HashSet::new();
     // Message candidates in queue order; the map both finds a streamed object's (ref, index)
@@ -238,13 +241,33 @@ pub fn scan_with(
             ObjectType::Commit if !env.is_import() => {
                 // Commits shared with an earlier ref are listed once, under that ref; a blob
                 // counts as new under every ref, since the kind's content rule depends on path.
-                let commits = git.new_commits(&target, &seen)?;
-                let fresh = git.new_objects(&target, &[])?;
+                // A target already walked has no commits left once it is excluded, and with no
+                // commits there are no entries for the fresh set to filter.
+                let commits = if seen_set.contains(&target) {
+                    Vec::new()
+                } else {
+                    git.new_commits(&target, &seen)?
+                };
+                let fresh = if commits.is_empty() {
+                    HashSet::new()
+                } else {
+                    git.new_objects(&target, &[])?
+                };
                 let entries = git.changed_entries(&commits)?;
+                seen_set.insert(target.clone());
                 seen.push(target);
                 (entries, Some(fresh), commits)
             }
-            ObjectType::Commit | ObjectType::Tree => (git.tree_entries(&target)?, None, Vec::new()),
+            ObjectType::Commit | ObjectType::Tree => {
+                let entries = match trees.entry(target) {
+                    hash_map::Entry::Occupied(hit) => hit.get().clone(),
+                    hash_map::Entry::Vacant(slot) => {
+                        let listed = git.tree_entries(slot.key())?;
+                        slot.insert(listed).clone()
+                    }
+                };
+                (entries, None, Vec::new())
+            }
             ObjectType::Blob => (vec![Entry::new(b"/".to_vec(), target)], None, Vec::new()),
         };
         for sha in commits.into_iter().chain(tags) {

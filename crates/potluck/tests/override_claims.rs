@@ -4,8 +4,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use potluck::db::audit::AuditFilter;
+use potluck::db::Db;
+use potluck::db::audit::{AuditCtx, AuditFilter};
 use potluck::db::overrides::OverrideRecord;
+use potluck::db::workspaces::NewWorkspace;
 use potluck::git::push::{RefMove, ZERO_SHA};
 use potluck::role::Role;
 use potluck::server::start;
@@ -15,14 +17,13 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
 use crate::common::{
-    FullServer, TestAccess, api_admin, api_team, api_user, api_workspace, call, client, failed,
-    full_server, git, git_server, ok, parse_config, work_tree, write_hook,
+    FullServer, TestAccess, api_admin, api_team, api_user, api_workspace, call, client, config_for,
+    create_user, failed, full_server, git, git_server, ok, parse_config, work_tree, write_hook,
 };
 
 /// `core/api` (unseeded) where `bob` holds write and one override is armed for him.
 struct Armed {
     server: FullServer,
-    #[allow(dead_code)]
     root: String,
     bob: String,
     ws: i64,
@@ -414,4 +415,89 @@ async fn a_push_whose_outcome_cannot_be_read_uses_the_override_up() {
         json!({"refs": null, "unknown": true})
     );
     running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_left_by_a_crash_is_used_up_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_for(dir.path());
+    let db = Db::open(&config.db_path()).unwrap();
+    db.migrate().await.unwrap();
+    let bob = create_user(&db, "bob", "pw-123456", false).await;
+    let team = db
+        .create_team(&Slug::parse("core").unwrap(), "Core", &AuditCtx::system())
+        .await
+        .unwrap();
+    let ws = db
+        .create_workspace(
+            NewWorkspace::new(
+                team.id(),
+                &Slug::parse("api").unwrap(),
+                "API",
+                "apinata",
+                "main",
+            ),
+            &AuditCtx::system(),
+        )
+        .await
+        .unwrap();
+    let id = db
+        .arm_override(ws.id(), bob.id(), "crash", "system", &AuditCtx::system())
+        .await
+        .unwrap();
+    db.claim_override(ws.id(), id)
+        .await
+        .unwrap()
+        .expect("claimable")
+        .keep();
+    db.close();
+    let running = potluck::server::start(&config).await.unwrap();
+    let row = running
+        .db()
+        .override_by_id(ws.id(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.consumed_at().is_some(),
+        "the interrupted push used it up"
+    );
+    assert_eq!(row.consumed_refs(), None);
+    let used = running
+        .db()
+        .audit(AuditFilter::new().action("override.use").limit(10))
+        .await
+        .unwrap();
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].actor_kind(), "system");
+    assert_eq!(
+        serde_json::from_str::<Value>(used[0].detail().unwrap()).unwrap(),
+        json!({"refs": null, "interrupted": true})
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_override_in_use_is_not_disarmed() {
+    let a = armed().await;
+    let claim = a
+        .server
+        .db()
+        .claim_override(a.ws, a.id)
+        .await
+        .unwrap()
+        .expect("claimable");
+    let url = a
+        .server
+        .api(&format!("/workspaces/core/api/overrides/{}", a.id));
+    let (status, body) = call(&url, Method::DELETE, Some(&a.root), None).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.to_string()
+            .contains("in use by a push in flight; retry"),
+        "{body}"
+    );
+    drop(claim);
+    let (status, body) = call(&url, Method::DELETE, Some(&a.root), None).await;
+    assert_eq!(status, 204, "{body}");
 }

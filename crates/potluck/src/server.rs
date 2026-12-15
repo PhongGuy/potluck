@@ -246,6 +246,15 @@ async fn start_inner(config: &Config, serve: Serve) -> Result<Running, ServerErr
             (state.db().clone(), None, Some(state))
         }
     };
+    // A claim still held at start belongs to a push that died with the last process; treat it as
+    // used rather than hand an override back whose push may have moved refs.
+    match db.reconcile_claims().await {
+        Ok(0) => {}
+        Ok(count) => {
+            tracing::warn!(count, "overrides held by an interrupted push were used up");
+        }
+        Err(err) => tracing::error!(error = %err, "could not use up overrides held at startup"),
+    }
     audit_repos(&db, config.repos_dir()).await;
     // Keep a duplicate of each listening socket so shutdown can take it out of LISTEN itself.
     let Bound {

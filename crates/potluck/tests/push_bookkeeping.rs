@@ -61,13 +61,12 @@ async fn import_server(with_override: bool) -> (GitServer, i64, i64) {
         .await
         .unwrap();
     let mut ctx = PushContext::new(ws.id(), "bob");
-    let mut access = TestAccess::new()
+    let access = TestAccess::new()
         .workspace("core", "api")
         .grant(TOKEN, "core", "api", Role::Write)
         .hook_env("POTLUCK_IMPORT", "1");
     if with_override {
         ctx = ctx.override_id(Some(id));
-        access = access.hook_env("POTLUCK_OVERRIDE", &id.to_string());
     }
     let server = crate::common::git_server_with(server, access.push_context(ctx)).await;
     (server, ws.id(), id)

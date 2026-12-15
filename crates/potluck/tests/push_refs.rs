@@ -55,6 +55,30 @@ fn parses_commands_and_skips_shallow_and_capabilities() {
 }
 
 #[test]
+fn object_ids_are_lowercased_so_they_compare_with_what_git_lists() {
+    let upper = A.to_uppercase();
+    let mut body = pkt(&format!("{upper} {} refs/heads/main\n", B.to_uppercase()));
+    body.extend_from_slice(b"0000");
+    assert_eq!(
+        parse_commands(body.as_slice()).unwrap(),
+        vec![RefCommand::new(A, B, "refs/heads/main")]
+    );
+}
+
+#[test]
+fn a_delimiter_or_response_end_in_place_of_the_flush_is_malformed() {
+    for special in ["0001", "0002"] {
+        let mut body = pkt(&format!("{ZERO_SHA} {A} refs/heads/main\n"));
+        body.extend_from_slice(special.as_bytes());
+        let err = parse_commands(body.as_slice()).unwrap_err();
+        assert!(
+            matches!(err, CommandError::Malformed { line: 2 }),
+            "{special}: {err:?}"
+        );
+    }
+}
+
+#[test]
 fn malformed_and_truncated_lists_are_errors() {
     let mut body = pkt(&format!("{ZERO_SHA} {A} refs/heads/main\n"));
     body.extend(pkt("hello world\n"));

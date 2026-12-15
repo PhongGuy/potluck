@@ -156,7 +156,12 @@ pub fn parse_commands<R: Read>(mut body: R) -> Result<Vec<RefCommand>, CommandEr
                 limit: MAX_COMMANDS,
             });
         }
-        commands.push(RefCommand::new(old, new, ref_name));
+        // git lists ids in lowercase, and takes either case in a command.
+        commands.push(RefCommand::new(
+            &old.to_ascii_lowercase(),
+            &new.to_ascii_lowercase(),
+            ref_name,
+        ));
     }
     Ok(commands)
 }

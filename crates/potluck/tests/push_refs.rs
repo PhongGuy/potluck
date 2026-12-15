@@ -65,6 +65,24 @@ fn object_ids_are_lowercased_so_they_compare_with_what_git_lists() {
     );
 }
 
+// The hook answers such a push with a readable refusal, so the list must still parse.
+#[test]
+fn a_ref_name_that_is_not_utf8_parses_with_its_bad_bytes_replaced() {
+    let mut line = format!("{ZERO_SHA} {A} refs/heads/caf").into_bytes();
+    line.extend_from_slice(b"\xe9\0report-status agent=\xff\n");
+    let mut body = format!("{:04x}", line.len() + 4).into_bytes();
+    body.extend_from_slice(&line);
+    body.extend(pkt(&format!("{A} {B} refs/heads/main\n")));
+    body.extend_from_slice(b"0000");
+    assert_eq!(
+        parse_commands(body.as_slice()).unwrap(),
+        vec![
+            RefCommand::new(ZERO_SHA, A, "refs/heads/caf\u{fffd}"),
+            RefCommand::new(A, B, "refs/heads/main"),
+        ]
+    );
+}
+
 #[test]
 fn a_delimiter_or_response_end_in_place_of_the_flush_is_malformed() {
     for special in ["0001", "0002"] {

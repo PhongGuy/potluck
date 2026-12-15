@@ -997,6 +997,29 @@ mod tests {
         assert!(import_pending(&db).await, "the import state is left alone");
     }
 
+    // The state change and its audit row stand or fall together.
+    #[tokio::test]
+    async fn a_failed_audit_row_leaves_the_override_as_it_was() {
+        let (_dir, db, ws, ov) = seeded().await;
+        db.claim_override(ws, ov).await.unwrap().unwrap().keep();
+        db.call(|c| {
+            Ok(c.execute_batch(
+                "CREATE TRIGGER boom BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'boom'); END",
+            )?)
+        })
+        .await
+        .unwrap();
+        let boom = |err: DbError| matches!(err, DbError::Sqlite(ref m) if m.contains("boom"));
+        assert!(boom(db.consume_unknown(ws, ov, "bob").await.unwrap_err()));
+        let row = db.override_by_id(ws, ov).await.unwrap().unwrap();
+        assert_eq!(row.consumed_at(), None, "not used up without its audit row");
+        assert!(boom(db.reconcile_claims().await.unwrap_err()));
+        let row = db.override_by_id(ws, ov).await.unwrap().unwrap();
+        assert_eq!(row.consumed_at(), None, "the reconcile rolled back too");
+        // Still claimed, so the next start can try again.
+        assert!(db.claim_override(ws, ov).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn a_known_push_still_records_its_ref_count() {
         let (_dir, db, ws, ov) = seeded().await;

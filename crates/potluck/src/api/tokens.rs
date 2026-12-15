@@ -1,7 +1,7 @@
 //! A user's own tokens, a server admin's view of anyone's, and `GET /me`.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -9,9 +9,10 @@ use super::AppState;
 use super::audit;
 use super::auth::Authenticated;
 use super::client_ip::ClientIp;
-use super::error::{ApiError, ApiResult};
+use super::error::{ApiError, ApiResult, ErrorResponse};
 use super::json::ApiJson;
 use super::objects::{IdentityJson, TokenJson, UserJson, WorkspaceJson, identity};
+use super::path::ApiPath;
 use super::{validate, workspaces};
 use crate::auth::token::MintedToken;
 use crate::clock::{normalize_rfc3339, now_rfc3339};
@@ -69,9 +70,10 @@ pub(super) async fn create(
     State(state): State<AppState>,
     auth: Authenticated,
     ip: ClientIp,
-    ApiJson(body): ApiJson<CreateToken>,
+    body: Result<ApiJson<CreateToken>, ErrorResponse>,
 ) -> ApiResult<(StatusCode, Json<CreatedToken>)> {
     let user_id = auth.require_user()?.user().id();
+    let ApiJson(body) = body?;
     let name = validate::token_name("name", &body.name)?;
     // Normalised stamps compare chronologically as strings, so "after now" is a string compare.
     let expires_at = match body.expires_at.as_deref() {
@@ -134,7 +136,7 @@ pub(super) async fn revoke(
     State(state): State<AppState>,
     auth: Authenticated,
     ip: ClientIp,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> ApiResult<StatusCode> {
     // A server admin may revoke anything; anyone else only their own, and others' tokens answer
     // like missing ones so their ids are not confirmed.
@@ -161,7 +163,7 @@ pub(super) async fn revoke(
 pub(super) async fn list_for_user(
     State(state): State<AppState>,
     auth: Authenticated,
-    Path(username): Path<String>,
+    ApiPath(username): ApiPath<String>,
 ) -> ApiResult<Json<Vec<TokenJson>>> {
     auth.require_server_admin()?;
     let user = state

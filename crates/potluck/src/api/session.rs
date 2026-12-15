@@ -56,14 +56,19 @@ pub(super) async fn create(
     })?;
 
     // Every credential failure gets the same refusal, checked in the order of the stored reason.
+    // A refusal that needs no password check still does the work of one, so its timing does not
+    // tell a real account from a made-up one.
     let Some(user) = state.db().user_by_username(&body.username).await? else {
+        spend_a_check(&state, body.password).await;
         return Err(refuse(&state, ip, &body.username, None, SignInFailure::UnknownUser).await);
     };
     let known = Some((user.id(), user.username()));
     if user.disabled() {
+        spend_a_check(&state, body.password).await;
         return Err(refuse(&state, ip, &body.username, known, SignInFailure::Disabled).await);
     }
     let Some(phc) = user.password_hash() else {
+        spend_a_check(&state, body.password).await;
         return Err(refuse(&state, ip, &body.username, known, SignInFailure::NoPassword).await);
     };
     // argon2 is deliberately slow, so it runs off the async workers.
@@ -114,6 +119,12 @@ pub(super) async fn create(
             user: UserJson::from(&user),
         }),
     ))
+}
+
+// One argon2 run at the server's cost, its result dropped.
+async fn spend_a_check(state: &AppState, password: String) {
+    let passwords = state.passwords().clone();
+    let _ = tokio::task::spawn_blocking(move || passwords.hash(&password)).await;
 }
 
 /// Counts and records the refusal and returns the 401. A failed insert is logged and answered the

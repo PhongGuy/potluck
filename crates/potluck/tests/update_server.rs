@@ -190,11 +190,13 @@ type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
 
 #[tokio::test]
 async fn the_flag_and_the_env_var_turn_the_daily_check_off() {
-    let cases: [Case; 4] = [
+    let cases: [Case; 6] = [
         (&[], &[], "daily"),
         (&["--no-update-check"], &[], "off"),
         (&[], &[("POTLUCK_UPDATE_CHECK", "false")], "off"),
         (&[], &[("POTLUCK_UPDATE_CHECK", "true")], "daily"),
+        (&[], &[("POTLUCK_UPDATE_CHECK", "0")], "off"),
+        (&[], &[("POTLUCK_UPDATE_CHECK", "1")], "daily"),
     ];
     for (flags, env, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -217,7 +219,7 @@ fn a_non_boolean_env_value_is_a_usage_error() {
             "--data",
         ])
         .arg(dir.path())
-        .env("POTLUCK_UPDATE_CHECK", "0")
+        .env("POTLUCK_UPDATE_CHECK", "maybe")
         .output()
         .unwrap();
     assert_eq!(

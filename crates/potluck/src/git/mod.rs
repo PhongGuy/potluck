@@ -78,3 +78,17 @@ impl Service {
         }
     }
 }
+
+/// The environment every git child of the server starts from: nothing but `PATH`, with global
+/// and system config switched off so the server user's own git config never shapes a
+/// repository or what is served, and replace refs ignored so git reads the objects named.
+pub(crate) fn clean_env(command: &mut tokio::process::Command) {
+    command.env_clear();
+    if let Some(search) = std::env::var_os("PATH") {
+        command.env("PATH", search);
+    }
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+}

@@ -395,8 +395,11 @@ impl GitEngine {
                 let tail = stderr_tail(stderr).await;
                 if let (Some(pidfd), Some(group)) = (pidfd, group) {
                     exited(pidfd).await;
+                    // Each look walks /proc, so the wait between looks grows while a stray lives.
+                    let mut pause = Duration::from_millis(20);
                     while strays_in_group(group).await {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        tokio::time::sleep(pause).await;
+                        pause = (pause * 2).min(Duration::from_millis(500));
                     }
                 }
                 (tail, child.wait().await)
@@ -517,15 +520,7 @@ impl GitEngine {
             .arg("receive.denyDeleteCurrent=refuse")
             .arg(service.subcommand())
             .arg("--stateless-rpc");
-        // The server's own git config must never shape what is served, so the child starts from an
-        // empty environment plus PATH, and global and system config are switched off.
-        cmd.env_clear();
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
-        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1");
+        super::clean_env(&mut cmd);
         if v2 {
             cmd.env("GIT_PROTOCOL", "version=2");
         }

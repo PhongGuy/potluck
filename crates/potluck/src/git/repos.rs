@@ -80,18 +80,13 @@ impl Repos {
         }
         // A clean environment, so the server user's own git config never shapes the repository.
         let mut command = Command::new(&self.git);
+        super::clean_env(&mut command);
         command
-            .env_clear()
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("init")
             .arg("-q")
             .arg("--bare")
             .arg(format!("--initial-branch={default_branch}"))
             .arg(&path);
-        if let Some(search) = std::env::var_os("PATH") {
-            command.env("PATH", search);
-        }
         // The directory is ours from the claim; on any failure remove it so a retry starts clean.
         let failure = match self.run(command, &path, "init", &[]).await {
             Ok(output) if output.status.success() => return Ok(path),
@@ -210,16 +205,11 @@ impl Repos {
         env: &[(&str, &str)],
     ) -> Result<String, RepoError> {
         let mut command = Command::new(&self.git);
+        super::clean_env(&mut command);
         command
-            .env_clear()
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .envs(env.iter().copied())
             .arg(format!("--git-dir={}", repo.display()))
             .args(args);
-        if let Some(search) = std::env::var_os("PATH") {
-            command.env("PATH", search);
-        }
         let output = self.run(command, repo, step, stdin).await?;
         if !output.status.success() {
             return Err(RepoError::Seed {

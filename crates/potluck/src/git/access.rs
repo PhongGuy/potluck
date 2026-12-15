@@ -154,22 +154,6 @@ pub trait GitAccess: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Access, ApiError>>;
 }
 
-/// The resolver until real token verification is wired: every token is unknown (401).
-/// A plain unit struct, so callers can name it as a value.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DenyAll;
-
-impl GitAccess for DenyAll {
-    fn resolve<'a>(
-        &'a self,
-        _credential: &'a Credential,
-        _team: &'a Slug,
-        _ws: &'a Slug,
-    ) -> BoxFuture<'a, Result<Access, ApiError>> {
-        Box::pin(async { Err(ApiError::unauthenticated("unknown token")) })
-    }
-}
-
 /// The resolver over `server.db`: the credential through `authenticate_with` (401 for an
 /// unknown, expired or revoked token or a disabled owner), the workspace by slugs (404), the
 /// role through `workspace_role` (server admins are `Admin` everywhere, else the highest grant;

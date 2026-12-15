@@ -191,17 +191,12 @@ fn is_sha(s: &str) -> bool {
 pub async fn list_refs(repos: &Repos, repo: &Path) -> Result<BTreeMap<String, String>, GitError> {
     // A clean environment, as `Repos::init` uses, so no user git config shapes the listing.
     let mut command = Command::new(repos.git());
+    super::clean_env(&mut command);
     command
-        .env_clear()
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .arg("--git-dir")
         .arg(repo)
         .arg("for-each-ref")
         .arg("--format=%(objectname) %(refname)");
-    if let Some(search) = std::env::var_os("PATH") {
-        command.env("PATH", search);
-    }
     let output = repos
         .run(command, repo, "for-each-ref", &[])
         .await

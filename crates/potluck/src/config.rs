@@ -4,6 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use clap::builder::BoolishValueParser;
 use url::{Host, Url};
 
 /// Flags of `potluck serve`; each has a `POTLUCK_*` environment variable.
@@ -20,7 +21,7 @@ pub struct ServeArgs {
     #[arg(long, env = "POTLUCK_PUBLIC_URL")]
     public_url: String,
     /// Accept a plain http public URL on a non-loopback host.
-    #[arg(long, env = "POTLUCK_INSECURE_HTTP", action = clap::ArgAction::SetTrue)]
+    #[arg(long, env = "POTLUCK_INSECURE_HTTP", action = clap::ArgAction::SetTrue, value_parser = BoolishValueParser::new())]
     insecure_http: bool,
     /// The git binary to spawn.
     #[arg(long, env = "POTLUCK_GIT", default_value = "git")]
@@ -53,10 +54,10 @@ pub struct ServeArgs {
     #[arg(long, env = "POTLUCK_OIDC_NAME")]
     oidc_name: Option<String>,
     /// Create a Potluck account at the first OIDC sign-in of an unlinked subject.
-    #[arg(long, env = "POTLUCK_OIDC_JIT", action = clap::ArgAction::SetTrue)]
+    #[arg(long, env = "POTLUCK_OIDC_JIT", action = clap::ArgAction::SetTrue, value_parser = BoolishValueParser::new())]
     oidc_jit: bool,
     /// Turn off the daily check for a new signed release.
-    #[arg(long = "no-update-check", env = "POTLUCK_UPDATE_CHECK", action = clap::ArgAction::SetFalse)]
+    #[arg(long = "no-update-check", env = "POTLUCK_UPDATE_CHECK", action = clap::ArgAction::SetFalse, value_parser = BoolishValueParser::new())]
     update_check: bool,
     /// Days an audit row of a change is kept; 0 keeps them forever.
     #[arg(long, env = "POTLUCK_AUDIT_RETENTION_DAYS", default_value_t = 365)]

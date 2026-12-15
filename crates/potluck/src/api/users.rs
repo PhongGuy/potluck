@@ -2,7 +2,7 @@
 //! for admins and the user themself, and `PUT`/`DELETE /users/{username}/oidc` for server admins.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -10,10 +10,11 @@ use super::AppState;
 use super::audit;
 use super::auth::Authenticated;
 use super::client_ip::ClientIp;
-use super::error::{ApiError, ApiResult};
+use super::error::{ApiError, ApiResult, ErrorResponse};
 use super::events;
 use super::json::ApiJson;
 use super::objects::UserJson;
+use super::path::ApiPath;
 use super::validate;
 use crate::db::OidcLink;
 use crate::db::accounts::{NewUser, UserPatch, UserRecord};
@@ -87,9 +88,10 @@ pub(super) async fn create(
     State(state): State<AppState>,
     auth: Authenticated,
     ip: ClientIp,
-    ApiJson(body): ApiJson<CreateUser>,
+    body: Result<ApiJson<CreateUser>, ErrorResponse>,
 ) -> ApiResult<(StatusCode, Json<UserJson>)> {
     auth.require_server_admin()?;
+    let ApiJson(body) = body?;
     // The whole body is checked before hashing, so a refusal costs no argon2 work.
     check_username(&body.username)?;
     validate::name("display_name", &body.display_name)?;
@@ -129,8 +131,8 @@ pub(super) async fn patch(
     State(state): State<AppState>,
     auth: Authenticated,
     ip: ClientIp,
-    Path(username): Path<String>,
-    ApiJson(body): ApiJson<PatchUser>,
+    ApiPath(username): ApiPath<String>,
+    body: Result<ApiJson<PatchUser>, ErrorResponse>,
 ) -> ApiResult<Json<UserJson>> {
     // Admins reach anyone; everyone else only themself, and another user is not even readable.
     let admin = auth.actor().is_server_admin();
@@ -139,6 +141,7 @@ pub(super) async fn patch(
     } else {
         Some(auth.require_user()?)
     };
+    let ApiJson(body) = body?;
     let is_self = caller.is_some_and(|user| user.user().username() == username);
     if !admin {
         if !is_self {
@@ -263,10 +266,11 @@ pub(super) async fn put_oidc(
     State(state): State<AppState>,
     auth: Authenticated,
     ip: ClientIp,
-    Path(username): Path<String>,
-    ApiJson(body): ApiJson<PutOidc>,
+    ApiPath(username): ApiPath<String>,
+    body: Result<ApiJson<PutOidc>, ErrorResponse>,
 ) -> ApiResult<Json<OidcLinkJson>> {
     let (issuer, user) = oidc_target(&state, &auth, &username).await?;
+    let ApiJson(body) = body?;
     let subject = subject(&body.subject)?;
     let link = state
         .db()
@@ -282,7 +286,7 @@ pub(super) async fn delete_oidc(
     State(state): State<AppState>,
     auth: Authenticated,
     ip: ClientIp,
-    Path(username): Path<String>,
+    ApiPath(username): ApiPath<String>,
 ) -> ApiResult<StatusCode> {
     let (issuer, user) = oidc_target(&state, &auth, &username).await?;
     state

@@ -10,7 +10,8 @@ use openidconnect::core::{
 use openidconnect::{
     AuthenticationFlow, AuthorizationCode, ClaimsVerificationError, ClientId, CsrfToken,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, IssuerUrl, Nonce,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, SignatureVerificationError,
+    TokenResponse,
 };
 
 use super::http::{IdpHttp, IdpHttpError};
@@ -108,6 +109,7 @@ struct Cache {
 
 /// One configured OpenID provider. Discovery and its keys are cached for a day; the cache lock
 /// is held across a fetch so concurrent sign-ins wait for one fetch.
+#[non_exhaustive]
 pub struct Provider {
     settings: OidcSettings,
     http: IdpHttp,
@@ -228,11 +230,13 @@ impl Provider {
         // never repeating the code exchange. A newer cached copy may predate the rotation, so
         // when it also fails, refresh once more past it.
         let claims = match verify(&client) {
-            Err(ClaimsVerificationError::SignatureVerification(_)) => {
+            Err(ClaimsVerificationError::SignatureVerification(why)) if key_may_be_new(&why) => {
                 let newer = self.forced_refresh(now, generation).await?;
                 let seen = newer.generation;
                 match verify(&self.client(newer.metadata, redirect_uri)?) {
-                    Err(ClaimsVerificationError::SignatureVerification(_)) if !newer.fetched => {
+                    Err(ClaimsVerificationError::SignatureVerification(why))
+                        if !newer.fetched && key_may_be_new(&why) =>
+                    {
                         let fetched = self.forced_refresh(now, seen).await?;
                         verify(&self.client(fetched.metadata, redirect_uri)?)
                     }
@@ -324,6 +328,7 @@ impl Provider {
     async fn fetch(&self, cache: &mut Cache, now: Instant) -> Result<(), ProviderError> {
         let issuer = IssuerUrl::new(self.settings.issuer().to_owned())
             .map_err(|_| ProviderError::Unavailable)?;
+        let started = Instant::now();
         match CoreProviderMetadata::discover_async(issuer, &self.http_client()).await {
             Ok(metadata) => {
                 let generation = cache.cached.as_ref().map_or(0, |c| c.generation + 1);
@@ -336,7 +341,8 @@ impl Provider {
                 Ok(())
             }
             Err(_) => {
-                cache.failed = Some(now);
+                // Stamped when the fetch gave up, or a hang as long as the pause would spend it.
+                cache.failed = Some(now + started.elapsed());
                 Err(ProviderError::Unavailable)
             }
         }
@@ -361,6 +367,18 @@ fn refused(reason: &'static str) -> ProviderError {
 fn unavailable(reason: &'static str) -> ProviderError {
     tracing::warn!(reason, "identity provider unavailable");
     ProviderError::Unavailable
+}
+
+// Whether newer keys could make this signature verify: only a key the copy lacks or holds in
+// an older form. A wrong algorithm or a missing signature stays wrong under any keys.
+fn key_may_be_new(why: &SignatureVerificationError) -> bool {
+    matches!(
+        why,
+        SignatureVerificationError::NoMatchingKey
+            | SignatureVerificationError::AmbiguousKeyId(_)
+            | SignatureVerificationError::InvalidKey(_)
+            | SignatureVerificationError::CryptoError(_)
+    )
 }
 
 // Whether `since` lies less than `pause` before `now`.

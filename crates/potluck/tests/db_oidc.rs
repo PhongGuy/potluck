@@ -240,6 +240,24 @@ async fn jit_creates_and_links_in_one_go() {
     );
 }
 
+// Two first sign-ins of one identity race to create its account: the loser gets the account
+// the winner made, and writes nothing.
+#[tokio::test]
+async fn creating_the_same_identity_twice_returns_the_first_account() {
+    let (_dir, db) = migrated_db().await;
+    let first = db
+        .create_jit_user(NewUser::new("ada", "Ada L"), ISS, "sub-ada", None)
+        .await
+        .unwrap();
+    let again = db
+        .create_jit_user(NewUser::new("ada", "Ada L"), ISS, "sub-ada", None)
+        .await
+        .unwrap();
+    assert_eq!(again.id(), first.id());
+    assert_eq!(actions(&db, "user.create").await.len(), 1);
+    assert_eq!(actions(&db, "user.oidc_link").await.len(), 1);
+}
+
 #[tokio::test]
 async fn a_taken_username_or_subject_writes_nothing() {
     let (_dir, db) = migrated_db().await;

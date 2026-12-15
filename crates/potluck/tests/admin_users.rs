@@ -321,3 +321,27 @@ async fn the_api_error_body_becomes_the_error_and_stdout_stays_empty() {
     assert!(err.to_string().ends_with("(field username)"), "{err}");
     running.shutdown().await;
 }
+
+// The CLI refuses a terminal for these two, since a typed password would echo.
+#[test]
+fn the_verbs_that_read_a_password_from_stdin_say_so() {
+    use clap::Parser as _;
+    use potluck::cli::{Cli, Command};
+    let reads = |args: &[&str]| {
+        let argv = ["potluck", "admin"].iter().chain(args).copied();
+        let Command::Admin(args) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("not the admin command")
+        };
+        args.reads_password_from_stdin()
+    };
+    assert!(reads(&["user", "create", "ada", "--password-stdin"]));
+    assert!(reads(&[
+        "user",
+        "reset-password",
+        "ada",
+        "--password-stdin"
+    ]));
+    assert!(!reads(&["user", "create", "ada"]));
+    assert!(!reads(&["user", "reset-password", "ada"]));
+    assert!(!reads(&["user", "list"]));
+}

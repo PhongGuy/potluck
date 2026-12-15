@@ -50,6 +50,7 @@ impl UpdateStatus {
 
 /// Checks a source for releases newer than the running version. Clones share one state.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct UpdateChecker {
     inner: Arc<Inner>,
 }
@@ -165,9 +166,10 @@ async fn check_once(inner: &Inner) -> Result<UpdateStatus, UpdateError> {
 // whether `latest` moved; the caller logs.
 async fn fetch_and_apply(inner: &Inner) -> Result<(UpdateStatus, Version, bool), UpdateError> {
     let client = build_client(&inner.source, &inner.current.to_string())?;
-    let manifest = fetch(&client, &inner.source.base, MANIFEST_FILE).await?;
-    let signature = fetch(&client, &inner.source.base, SIGNATURE_FILE).await?;
-    let release = verify_release(&inner.source.keys, &manifest, &signature)?;
+    // One limit over the whole exchange, so a caller waiting on the check knows its bound.
+    let release = tokio::time::timeout(inner.source.total, fetch_release(&client, &inner.source))
+        .await
+        .map_err(|_| UpdateError::Network)??;
     let version = Version::parse(release.version())
         .map_err(|_| UpdateError::Manifest { field: "version" })?;
     // Under one guard, taken after the last await so the future stays Send: a final release
@@ -184,6 +186,23 @@ async fn fetch_and_apply(inner: &Inner) -> Result<(UpdateStatus, Version, bool),
     }
     state.checked_at = Some(clock::now_rfc3339());
     Ok((state.clone(), version, moved))
+}
+
+// The verified release. A release published between the two fetches pairs a new manifest with
+// the old signature, so a signature that does not match gets one second reading of both.
+async fn fetch_release(
+    client: &reqwest::Client,
+    source: &UpdateSource,
+) -> Result<Release, UpdateError> {
+    let mut second = false;
+    loop {
+        let manifest = fetch(client, &source.base, MANIFEST_FILE).await?;
+        let signature = fetch(client, &source.base, SIGNATURE_FILE).await?;
+        match verify_release(&source.keys, &manifest, &signature) {
+            Err(UpdateError::BadSignature) if !second => second = true,
+            other => return other,
+        }
+    }
 }
 
 impl Inner {

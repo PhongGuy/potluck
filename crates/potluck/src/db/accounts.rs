@@ -69,6 +69,11 @@ impl NewUser {
             ..self
         }
     }
+
+    /// The login name asked for.
+    pub(super) fn username(&self) -> &str {
+        &self.username
+    }
 }
 
 impl std::fmt::Debug for NewUser {

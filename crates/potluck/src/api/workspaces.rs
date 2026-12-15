@@ -13,6 +13,7 @@ use super::client_ip::ClientIp;
 use super::error::{ApiError, ApiResult, ErrorResponse};
 use super::json::ApiJson;
 use super::objects::{WorkspaceJson, noreply_host};
+use super::path::ApiPath;
 use super::teams::check_slug;
 use super::validate;
 use super::{Actor, AppState};
@@ -48,7 +49,7 @@ pub(super) async fn create(
     State(state): State<AppState>,
     auth: Authenticated,
     ip: ClientIp,
-    Path(team): Path<String>,
+    ApiPath(team): ApiPath<String>,
     body: Result<ApiJson<CreateWorkspace>, ErrorResponse>,
 ) -> ApiResult<(StatusCode, Json<WorkspaceJson>)> {
     auth.require_server_admin()?;
@@ -175,12 +176,11 @@ pub(super) async fn list(
     RawQuery(query): RawQuery,
 ) -> ApiResult<Json<Vec<WorkspaceJson>>> {
     // An unknown kind is a filter that matches nothing, not a validation error.
-    let kind = query
-        .as_deref()
-        .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("kind=")));
+    let kind = url::form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes())
+        .find_map(|(name, value)| (name == "kind").then(|| value.into_owned()));
     let mut list = held_records(&state, auth.actor()).await?;
     if let Some(kind) = kind {
-        list.retain(|(ws, _)| ws.kind() == kind);
+        list.retain(|(ws, _)| ws.kind() == kind.as_str());
     }
     Ok(Json(to_json(&state, &list)))
 }
@@ -340,10 +340,11 @@ fn to_json(state: &AppState, list: &[(WorkspaceRecord, Role)]) -> Vec<WorkspaceJ
 /// and answered with a fixed message.
 fn repo_error(err: RepoError) -> ApiError {
     match err {
-        RepoError::Exists { path } => ApiError::conflict(format!(
-            "repository directory {} already exists",
-            path.display()
-        )),
+        // Where the data lives is the operator's to know, so the path goes to the log only.
+        RepoError::Exists { path } => {
+            tracing::warn!(path = %path.display(), "a repository directory is already there");
+            ApiError::conflict("a repository directory for this workspace already exists")
+        }
         err => {
             tracing::error!(error = %inert_chain(&err), "repository error");
             ApiError::internal("repository error")

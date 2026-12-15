@@ -76,6 +76,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if args.is_backup() && std::io::stdout().is_terminal() {
                 return Err(crate::backup::BackupError::Terminal.into());
             }
+            if args.reads_password_from_stdin() && std::io::stdin().is_terminal() {
+                return Err(crate::admin::AdminError::PasswordFromTerminal.into());
+            }
             let mut stdin = std::io::stdin().lock();
             let mut stdout = std::io::stdout().lock();
             crate::admin::run(*args, &mut stdin, &mut stdout).await?;

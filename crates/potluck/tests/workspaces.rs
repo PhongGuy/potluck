@@ -183,6 +183,11 @@ async fn an_orphan_directory_is_a_conflict() {
             .contains("directory"),
         "{err}"
     );
+    let data = app._dir.path().to_str().unwrap();
+    assert!(
+        !err.to_string().contains(data),
+        "the answer does not show where the server keeps its data: {err}"
+    );
     assert_eq!(
         app.db.workspace_by_slugs("core", "api").await.unwrap(),
         None,

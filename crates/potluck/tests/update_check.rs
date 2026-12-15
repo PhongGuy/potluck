@@ -136,6 +136,50 @@ async fn a_stalled_server_hits_the_total_timeout() {
     );
 }
 
+// A release published between the two fetches pairs a new manifest with the old signature;
+// reading both again settles it.
+#[tokio::test]
+async fn a_release_published_between_the_two_fetches_is_read_again() {
+    let (server, key) = (ReleaseServer::start().await, TestKey::new());
+    server.set(MANIFEST, Reply::Body(manifest("1.2.0")));
+    server.set(
+        SIG,
+        Reply::Then(key.sign(&manifest("1.1.0")), key.sign(&manifest("1.2.0"))),
+    );
+    let status = checker(&server, &key).check().await.unwrap();
+    assert_eq!(status.latest().map(|r| r.version()), Some("1.2.0"));
+    assert_eq!(server.manifest_hits(), 2);
+}
+
+#[tokio::test]
+async fn a_signature_that_stays_wrong_is_read_only_twice() {
+    let (server, key) = (ReleaseServer::start().await, TestKey::new());
+    server.set(MANIFEST, Reply::Body(manifest("1.2.0")));
+    server.set(SIG, Reply::Body(key.sign(&manifest("1.1.0"))));
+    let err = checker(&server, &key).check().await.unwrap_err();
+    assert_eq!(err, UpdateError::BadSignature);
+    assert_eq!(server.manifest_hits(), 2);
+}
+
+// The limit covers the whole check, so a caller waiting on it knows how long that can be.
+#[tokio::test]
+async fn the_total_timeout_covers_both_files_together() {
+    let (server, key) = (ReleaseServer::start().await, TestKey::new());
+    let body = manifest("1.1.0");
+    let slow = Duration::from_millis(700);
+    server.set(SIG, Reply::Slow(slow, key.sign(&body)));
+    server.set(MANIFEST, Reply::Slow(slow, body));
+    let source = server
+        .source(&key)
+        .with_timeouts(Duration::from_secs(1), Duration::from_secs(1));
+    let err = UpdateChecker::new(source, "1.0.0")
+        .unwrap()
+        .check()
+        .await
+        .unwrap_err();
+    assert_eq!(err, UpdateError::Network);
+}
+
 #[tokio::test]
 async fn a_current_version_that_is_not_semver_is_refused() {
     let (server, key) = (ReleaseServer::start().await, TestKey::new());

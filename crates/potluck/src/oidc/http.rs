@@ -34,6 +34,7 @@ pub enum IdpHttpError {
 
 /// An HTTP client for one identity provider. Clones share one connection pool.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct IdpHttp {
     client: reqwest::Client,
     max_body: usize,

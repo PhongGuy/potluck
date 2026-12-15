@@ -208,6 +208,13 @@ async fn start_inner(config: &Config, serve: Serve) -> Result<Running, ServerErr
     }
     // Lock before anything opens, writes or binds, so a second instance touches nothing.
     let _lock = lock_data_dir(config)?;
+    // A backup killed outright leaves a second copy of every repository behind.
+    let data = config.data().to_path_buf();
+    if let Err(err) =
+        tokio::task::spawn_blocking(move || crate::backup::clear_stale_staging(&data)).await
+    {
+        tracing::warn!(error = %err, "clearing a stale backup staging copy failed");
+    }
     // Nothing can push until the listeners bind, so leftovers of a receive-pack killed while no
     // server ran are swept here. A sweep that fails is logged and never stops the start.
     let repos = config.repos_dir();

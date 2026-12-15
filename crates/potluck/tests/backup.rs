@@ -548,3 +548,26 @@ fn a_missing_database_fails_through_the_binary() {
         "{out:?}"
     );
 }
+
+// A backup killed outright leaves a second copy of every repository in the volume; the next
+// start clears it, unless a backup is running beside the server right now.
+#[tokio::test]
+async fn a_start_clears_a_stale_staging_copy_but_not_a_running_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let stale = dir.path().join("tmp/backup/repos/core/api.git");
+    std::fs::create_dir_all(&stale).unwrap();
+    let first = potluck::server::start(&config_for(dir.path()))
+        .await
+        .unwrap();
+    assert!(!dir.path().join("tmp/backup").exists(), "the copy is gone");
+    first.shutdown().await;
+
+    std::fs::create_dir_all(&stale).unwrap();
+    let lock = File::create(dir.path().join("tmp/backup.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let second = potluck::server::start(&config_for(dir.path()))
+        .await
+        .unwrap();
+    assert!(stale.exists(), "a backup holds the lock, so its copy stays");
+    second.shutdown().await;
+}

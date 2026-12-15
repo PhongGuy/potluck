@@ -315,6 +315,26 @@ fn take_lock(tmp: &Path) -> Result<BackupLock, BackupError> {
     }
 }
 
+/// Removes the staging copy a killed backup left under `<data>/tmp/backup`, unless a backup
+/// holds the lock right now. Best effort: a failure is logged and nothing is returned.
+pub fn clear_stale_staging(data: &Path) {
+    let tmp = data.join("tmp");
+    let staging = tmp.join("backup");
+    if !staging.exists() {
+        return;
+    }
+    match take_lock(&tmp) {
+        Ok(_lock) => match remove_dir(&staging) {
+            Ok(()) => tracing::info!("removed the staging copy an interrupted backup left"),
+            Err(error) => {
+                tracing::warn!(%error, "a stale backup staging copy could not be removed")
+            }
+        },
+        Err(BackupError::InProgress) => {}
+        Err(error) => tracing::warn!(%error, "the backup lock could not be checked"),
+    }
+}
+
 /// Refuses when the volume's free space is below the size of `repos/` and the database plus
 /// the reserve.
 fn check_space(data: &Path, db: &Path, reserve: u64) -> Result<(), BackupError> {

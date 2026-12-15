@@ -245,7 +245,10 @@ impl Db {
     /// Records an accepted push in one transaction: `override_id` (when given and still armed)
     /// gets `consumed_at = now` and `consumed_refs = moves` as JSON, and the workspace's
     /// `import_pending` becomes 0. A consume also writes `override.use` with `pusher`, looked up
-    /// by username, as its actor; a missing pusher is `DbError::Sqlite`. All persist or none does.
+    /// by username, as its actor; a missing pusher is `DbError::Sqlite`. An `override_id` that is
+    /// no longer armed (consumed by another push, or disarmed) means this push ran unscanned on
+    /// it, so each move gets a `push.relaxation` row with the rule `unscanned_push`. All persist
+    /// or none does.
     pub async fn record_push(
         &self,
         workspace_id: i64,
@@ -257,6 +260,16 @@ impl Db {
         let used = OverrideUsed { refs: moves.len() };
         let refs = serde_json::to_string(moves)
             .map_err(|err| DbError::Sqlite(format!("could not encode the moved refs: {err}")))?;
+        let moved: Vec<(String, String, String)> = moves
+            .iter()
+            .map(|m| {
+                (
+                    m.ref_name().to_owned(),
+                    m.old().to_owned(),
+                    m.new_sha().to_owned(),
+                )
+            })
+            .collect();
         self.call(move |conn| {
             // An error at any step drops `tx` uncommitted, which rolls the consume back.
             let tx = conn.transaction()?;
@@ -279,6 +292,30 @@ impl Db {
                 )?;
                 let entry = override_entry(&tx, AuditAction::OverrideUse, id)?.detail(&used)?;
                 audit::insert(&tx, &AuditCtx::user(pusher_id, &pusher), &entry)?;
+            }
+            if let (false, Some(id)) = (override_consumed, override_id)
+                && let Some(workspace) = team_ws_name(&tx, workspace_id)?
+            {
+                let pusher_id: i64 = tx.query_row(
+                    "SELECT id FROM users WHERE username = ?1",
+                    [&pusher],
+                    |row| row.get(0),
+                )?;
+                let ctx = AuditCtx::user(pusher_id, &pusher);
+                for (ref_name, old, new) in &moved {
+                    let detail = PushRelaxed {
+                        ref_name,
+                        old,
+                        new,
+                        rule: "unscanned_push",
+                        override_id: Some(id),
+                    };
+                    let entry = Entry::new(AuditAction::PushRelaxation)
+                        .target("workspace", Some(workspace_id), Some(&workspace))
+                        .workspace(&workspace)
+                        .detail(&detail)?;
+                    audit::insert(&tx, &ctx, &entry)?;
+                }
             }
             let import_cleared = tx.execute(
                 "UPDATE workspaces SET import_pending = 0 WHERE id = ?1 AND import_pending = 1",

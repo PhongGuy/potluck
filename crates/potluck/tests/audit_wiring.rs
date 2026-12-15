@@ -692,6 +692,57 @@ async fn arming_and_disarming_write_rows_and_consumed_or_missing_do_not() {
     );
 }
 
+// The push captured its override when it began and skipped the scan; whatever happened to the
+// override since, the unscanned push must leave a trace.
+#[tokio::test]
+async fn a_push_whose_override_is_no_longer_armed_is_audited_as_unscanned() {
+    let app = test_app().await;
+    let root = api_admin(&app.db).await;
+    let (bob, _) = api_user(&app.db, "bob").await;
+    api_team(&app.url(""), &root, "core").await;
+    api_workspace(&app.url(""), &root, "core", "api", true).await;
+    let ws_id = app
+        .db
+        .workspace_by_slugs("core", "api")
+        .await
+        .unwrap()
+        .unwrap()
+        .id();
+    let a = "a".repeat(40);
+    let zero = potluck::git::push::ZERO_SHA;
+    let moves = [potluck::git::push::RefMove::new(
+        "refs/heads/main",
+        zero,
+        &a,
+    )];
+    let ctx = AuditCtx::system();
+    let arm = || {
+        app.db
+            .arm_override(ws_id, bob.id(), "fixture", "system", &ctx)
+    };
+    let disarmed = arm().await.unwrap();
+    app.db
+        .disarm_override(ws_id, disarmed, &AuditCtx::system())
+        .await
+        .unwrap();
+    let consumed = arm().await.unwrap();
+    for id in [disarmed, consumed, consumed] {
+        app.db
+            .record_push(ws_id, Some(id), &moves, "bob")
+            .await
+            .unwrap();
+    }
+    assert_eq!(rows(&app.db, "override.use").await.len(), 1);
+    let unscanned = rows(&app.db, "push.relaxation").await;
+    let details: Vec<Value> = unscanned.iter().map(detail).collect();
+    let row = |id: i64| json!({"ref": "refs/heads/main", "old": zero, "new": a, "rule": "unscanned_push", "override": id});
+    assert_eq!(details, [row(disarmed), row(consumed)]);
+    assert_eq!(
+        (unscanned[0].actor_name(), unscanned[0].workspace()),
+        (Some("bob"), Some("core/api"))
+    );
+}
+
 #[tokio::test]
 async fn a_consuming_push_writes_override_use_once() {
     let app = test_app().await;

@@ -385,3 +385,32 @@ fn an_import_lists_a_shared_tip_tree_once() {
         .count();
     assert_eq!(lists, 1, "{:?}", spawns(&log));
 }
+
+#[test]
+fn an_import_lists_each_target_tree_by_its_own_name() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    let clean = s.stage_commit("clean");
+    s.write(
+        "creds.txt",
+        include_bytes!("fixtures/secret-check/bad/aws-access-key.txt"),
+    );
+    let dirty = s.stage_commit("creds");
+    let updates = [
+        created(&clean, "refs/heads/a"),
+        created(&dirty, "refs/heads/b"),
+    ];
+    let found = scan(&HookEnv::new(None, true, None), &updates, &git_for(&s)).unwrap();
+    let rows: Vec<String> = found
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {} {}",
+                String::from_utf8_lossy(r.ref_name()),
+                String::from_utf8_lossy(r.path()),
+                r.finding().rule()
+            )
+        })
+        .collect();
+    assert_eq!(rows, ["refs/heads/b creds.txt aws"]);
+}

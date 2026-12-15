@@ -325,12 +325,14 @@ impl Git {
         }
     }
 
-    /// `rev-list <tip> --not --all <exclude..>`: commits new to the repository.
+    /// `rev-list --stdin --not --all` fed `<tip>` and `^<exclude>..`: commits new to the
+    /// repository.
     pub fn new_commits(&self, tip: &Sha, exclude: &[Sha]) -> Result<Vec<Sha>, GitCmdError> {
         self.rev_list(&[], tip, exclude)
     }
 
-    /// `rev-list --objects <tip> --not --all <exclude..>`: every new object's name.
+    /// `rev-list --objects --stdin --not --all` fed `<tip>` and `^<exclude>..`: every new
+    /// object's name.
     pub fn new_objects(&self, tip: &Sha, exclude: &[Sha]) -> Result<HashSet<Sha>, GitCmdError> {
         Ok(self
             .rev_list(&["--objects"], tip, exclude)?
@@ -338,8 +340,8 @@ impl Git {
             .collect())
     }
 
-    /// `rev-list --objects --filter=object:type=tag --filter-provided-objects <tip> --not --all
-    /// <exclude..>`: every annotated tag new to the repository from `tip` down to its target,
+    /// `rev-list --objects --filter=object:type=tag --filter-provided-objects --stdin --not
+    /// --all` fed `<tip>` and `^<exclude>..`: every annotated tag new to the repository from `tip` down to its target,
     /// `tip` itself included when it is one; empty when `tip` is a commit, tree or blob.
     pub fn new_tags(&self, tip: &Sha, exclude: &[Sha]) -> Result<Vec<Sha>, GitCmdError> {
         self.rev_list(
@@ -671,8 +673,9 @@ impl Git {
         running.finish()
     }
 
-    /// `rev-list <flags> <tip> --not --all <exclude..>`, keeping the first token of each line:
-    /// with `--objects` a line may carry a path after the name, in any bytes.
+    /// `rev-list <flags> --stdin --not --all` fed `<tip>` and `^<exclude>..`, keeping the first
+    /// token of each line: with `--objects` a line may carry a path after the name, in any
+    /// bytes.
     fn rev_list(
         &self,
         flags: &[&str],

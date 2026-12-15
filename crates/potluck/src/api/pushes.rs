@@ -18,8 +18,8 @@ use crate::unicode::inert;
 /// `override_id`, `override_consumed`, `import_cleared`, `refs` as `ref old..new` joined by
 /// `, `), then `Notices::publish`. An empty `moves` logs at debug and does nothing else. A
 /// database failure is logged at error and the notices still go out: the refs have moved. An
-/// `override_id` that was not consumed (already consumed by a concurrent push) is logged at warn
-/// as "override already consumed; this push was accepted without a scan".
+/// `override_id` that was not consumed (consumed by a concurrent push, or disarmed meanwhile) is
+/// logged at warn as "override no longer armed; this push was accepted without a scan".
 pub(crate) async fn record(state: AppState, push: PushContext, moves: Vec<RefMove>) {
     let workspace_id = push.workspace_id();
     let pusher = push.pusher();
@@ -53,7 +53,7 @@ pub(crate) async fn record(state: AppState, push: PushContext, moves: Vec<RefMov
                     workspace_id,
                     pusher,
                     override_id,
-                    "override already consumed; this push was accepted without a scan"
+                    "override no longer armed; this push was accepted without a scan"
                 );
             }
         }

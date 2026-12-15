@@ -143,6 +143,51 @@ async fn an_hs256_token_is_refused_even_when_the_provider_advertises_it() {
     assert_eq!(err, ProviderError::Refused);
 }
 
+// Fresh keys cannot make a wrong algorithm right, so it must not spend the forced refresh.
+#[tokio::test]
+async fn a_token_in_a_disallowed_algorithm_forces_no_key_refresh() {
+    let (_dir, idp, provider) = setup().await;
+    let now = Instant::now();
+    sign_in(&idp, &provider, now).await.unwrap();
+    let (discovery, jwks) = (idp.discovery_calls(), idp.jwks_calls());
+    idp.set_fault(Fault::Hs256);
+    let err = sign_in(&idp, &provider, now).await.unwrap_err();
+    assert_eq!(err, ProviderError::Refused);
+    assert_eq!((idp.discovery_calls(), idp.jwks_calls()), (discovery, jwks));
+}
+
+// The pause counts from when the fetch failed: a provider that hangs until the timeout must
+// not find the pause already spent.
+#[tokio::test]
+async fn the_pause_after_a_slow_failure_counts_from_the_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let idp = MockIdp::start().await;
+    let provider = Provider::new(idp.settings(dir.path(), false), impatient_http());
+    idp.set_fault(Fault::Hang);
+    let t0 = Instant::now();
+    provider
+        .authorize_url_at(t0, REDIRECT, "s", "n", VERIFIER)
+        .await
+        .unwrap_err();
+    let waited = t0.elapsed();
+    assert!(waited >= Duration::from_millis(900), "the fetch hung");
+    idp.set_fault(Fault::None);
+    let calls = idp.discovery_calls();
+    // Ten seconds after the call began, but less than ten after it failed.
+    let err = provider
+        .authorize_url_at(
+            t0 + Duration::from_millis(10_300),
+            REDIRECT,
+            "s",
+            "n",
+            VERIFIER,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProviderError::Unavailable);
+    assert_eq!(idp.discovery_calls(), calls, "nothing is fetched yet");
+}
+
 #[tokio::test]
 async fn a_pkce_verifier_outside_the_rfc_length_is_refused() {
     let (_dir, _idp, provider) = setup().await;

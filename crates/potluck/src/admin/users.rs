@@ -183,7 +183,7 @@ pub(crate) async fn run(cmd: UserCmd, cx: &mut Context<'_>) -> Result<(), AdminE
             let body = json!({"subject": subject}).to_string();
             cx.call(Verb::Put, &target, Some(&body), &[200], |link| {
                 let stored = link["subject"].as_str().unwrap_or(&subject);
-                format!("linked {username} to {stored}\n")
+                format!("linked {username} to {}\n", output::escape(stored))
             })
             .await
         }

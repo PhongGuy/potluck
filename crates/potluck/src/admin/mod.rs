@@ -39,6 +39,22 @@ impl AdminArgs {
     pub fn is_backup(&self) -> bool {
         matches!(self.noun, Noun::Backup(_))
     }
+
+    /// Whether this verb reads a password from stdin, which must then not be a terminal.
+    pub fn reads_password_from_stdin(&self) -> bool {
+        matches!(
+            self.noun,
+            Noun::User(
+                users::UserCmd::Create {
+                    password_stdin: true,
+                    ..
+                } | users::UserCmd::ResetPassword {
+                    password_stdin: true,
+                    ..
+                }
+            )
+        )
+    }
 }
 
 /// What to manage.
@@ -132,6 +148,9 @@ pub enum AdminError {
     /// `--password-stdin` could not read stdin, or it was not UTF-8.
     #[error("cannot read the password from stdin")]
     Stdin(#[source] io::Error),
+    /// `--password-stdin` with a terminal as stdin, where the typed password would show.
+    #[error("refusing to read a password typed at a terminal; pipe it in")]
+    PasswordFromTerminal,
     /// An argument that goes into the request path is not a valid name.
     #[error("invalid {arg} {value:?}")]
     BadName {

@@ -267,27 +267,30 @@ impl Db {
     }
 
     /// Claims an armed override for one push: stamps `claimed_at` only while the row is
-    /// unconsumed and unclaimed, so `Some` goes to exactly one caller.
+    /// unconsumed and unclaimed, so `Some` goes to exactly one caller. A caller that goes away
+    /// before the reply leaves the row released.
     pub async fn claim_override(
         &self,
         workspace_id: i64,
         id: i64,
     ) -> Result<Option<OverrideClaim>, DbError> {
-        let claimed = self
-            .call(move |conn| {
-                Ok(conn.execute(
-                    "UPDATE overrides SET claimed_at = ?1 WHERE id = ?2 AND workspace_id = ?3 \
-                     AND consumed_at IS NULL AND claimed_at IS NULL",
-                    params![clock::now_rfc3339(), id, workspace_id],
-                )? == 1)
-            })
-            .await?;
-        Ok(claimed.then(|| OverrideClaim {
-            db: self.clone(),
-            workspace_id,
-            id,
-            kept: false,
-        }))
+        // The guard is built on the database thread, so a reply nobody receives drops it there
+        // and releases the row.
+        let db = self.clone();
+        self.call(move |conn| {
+            let changed = conn.execute(
+                "UPDATE overrides SET claimed_at = ?1 WHERE id = ?2 AND workspace_id = ?3 \
+                 AND consumed_at IS NULL AND claimed_at IS NULL",
+                params![clock::now_rfc3339(), id, workspace_id],
+            )?;
+            Ok((changed == 1).then(|| OverrideClaim {
+                db,
+                workspace_id,
+                id,
+                kept: false,
+            }))
+        })
+        .await
     }
 
     /// Removes an armed override and writes its `override.disarm` row in one transaction; see
@@ -838,5 +841,40 @@ mod tests {
         .unwrap();
         let _held = db.claim_override(ws, ov).await.unwrap().unwrap();
         assert_eq!(db.armed_override(ws, 1).await.unwrap(), Some(6));
+    }
+
+    #[tokio::test]
+    async fn a_claim_whose_caller_went_away_is_released() {
+        let (_dir, db, ws, ov) = seeded().await;
+        // Hold the database thread so the claim job is queued but unrun when its caller drops.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::spawn({
+            let db = db.clone();
+            async move {
+                db.call(move |_| {
+                    started_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+            }
+        });
+        started_rx.await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                db.claim_override(ws, ov)
+            )
+            .await
+            .is_err(),
+            "the claim is queued behind the blocker"
+        );
+        go_tx.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        // The ping runs after the claim job, which queues the release before it ends.
+        db.ping().await.unwrap();
+        let row = db.override_by_id(ws, ov).await.unwrap().unwrap();
+        assert_eq!(row.claimed_at(), None, "an undelivered claim is released");
     }
 }

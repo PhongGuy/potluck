@@ -149,8 +149,13 @@ impl Db {
         let thread = std::thread::Builder::new()
             .name("potluck-db".to_owned())
             .spawn(move || {
+                // A job that panics drops its reply, so its caller gets `Closed`, and an open
+                // transaction rolls back as it unwinds; the thread and the connection go on.
                 for job in rx {
-                    job(&mut conn);
+                    let run = std::panic::AssertUnwindSafe(|| job(&mut conn));
+                    if std::panic::catch_unwind(run).is_err() {
+                        tracing::error!("a database call panicked; the connection carries on");
+                    }
                 }
             })
             .map_err(|err| {
@@ -352,6 +357,18 @@ mod tests {
             .unwrap();
         assert_eq!(sync, 1, "synchronous=NORMAL");
         assert_eq!(busy, 5000, "busy_timeout in milliseconds");
+    }
+
+    // One query that panics must not take the server's only connection with it.
+    #[tokio::test]
+    async fn a_call_that_panics_fails_alone_and_the_thread_lives_on() {
+        let (_dir, db) = temp_db();
+        let err = db
+            .call(|_| -> Result<(), DbError> { panic!("a bug in one query") })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::Closed), "got {err:?}");
+        db.ping().await.unwrap();
     }
 
     #[tokio::test]

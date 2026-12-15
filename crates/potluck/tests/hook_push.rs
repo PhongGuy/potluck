@@ -3,14 +3,17 @@
 use std::path::Path;
 use std::time::Duration;
 
+use potluck::db::audit::AuditCtx;
+use potluck::db::workspaces::NewWorkspace;
 use potluck::git::GitLimits;
+use potluck::git::access::PushContext;
 use potluck::role::Role;
 use potluck::server::start;
 use potluck::slug::Slug;
 
 use crate::common::{
-    APINATA_FORMAT, GitServer, TestAccess, api_admin, api_team, api_workspace, client, failed, git,
-    git_server, ok, parse_config, work_tree, write_script,
+    APINATA_FORMAT, GitServer, TestAccess, api_admin, api_team, api_workspace, client, create_user,
+    failed, git, git_server, ok, parse_config, work_tree, write_script,
 };
 
 const TOKEN: &str = "plk_writer_token_000000000000000000000000000";
@@ -230,7 +233,41 @@ async fn import_mode_scans_the_tip_tree_only() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_armed_override_passes_the_push_unscanned() {
-    let (server, home, url) = apinata_server(&[("POTLUCK_OVERRIDE", "7")]).await;
+    // The override reaches the hook only through a row the route claims, so arm one for bob.
+    let (server, home, _) = apinata_server(&[]).await;
+    let bob = create_user(&server.db, "bob", "pw-123456", false).await;
+    let team = server
+        .db
+        .create_team(&Slug::parse("core").unwrap(), "Core", &AuditCtx::system())
+        .await
+        .unwrap();
+    let ws = server
+        .db
+        .create_workspace(
+            NewWorkspace::new(
+                team.id(),
+                &Slug::parse("api").unwrap(),
+                "API",
+                "apinata",
+                "main",
+            ),
+            &AuditCtx::system(),
+        )
+        .await
+        .unwrap();
+    let id = server
+        .db
+        .arm_override(ws.id(), bob.id(), "secrets", "system", &AuditCtx::system())
+        .await
+        .unwrap();
+    let access = TestAccess::new()
+        .workspace("core", "api")
+        .grant(TOKEN, "core", "api", Role::Write)
+        .grant(ADMIN, "core", "api", Role::Admin)
+        .hook_env("POTLUCK_KIND", "apinata")
+        .push_context(PushContext::new(ws.id(), "bob").override_id(Some(id)));
+    let server = crate::common::git_server_with(server, access).await;
+    let url = server.url("core", "api");
     let work = work_tree(&home, "work");
     std::fs::write(work.join(".env"), "x\n").unwrap();
     commit_all(&home, &work, "env");

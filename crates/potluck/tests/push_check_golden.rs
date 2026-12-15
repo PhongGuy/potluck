@@ -428,3 +428,60 @@ fn every_single_failure_still_refuses_with_its_own_reason() {
     .unwrap_err();
     assert!(matches!(err, ScanError::Rules), "{err:?}");
 }
+
+/// A git that exits 2 for `cat-file --batch` only and is the isolated git otherwise.
+fn failing_batch_git(s: &Scratch) -> Git {
+    let iso = s.isolated_git();
+    let script = s.script(
+        "fail-batch",
+        &format!(
+            "if [ \"$1\" = cat-file ] && [ \"$2\" = --batch ]; then cat >/dev/null; echo broken >&2; exit 2; fi\nexec '{}' \"$@\"\n",
+            iso.display()
+        ),
+    );
+    Git::new(script, Some(s.bare.clone()))
+}
+
+fn assert_failed(err: &ScanError, sub: &str, what: &str) {
+    assert!(
+        matches!(err, ScanError::Git(GitCmdError::Failed { subcommand, .. }) if *subcommand == sub),
+        "{what}: {err:?}"
+    );
+}
+
+#[test]
+fn a_later_failing_git_call_still_refuses_with_its_own_reason() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    s.commit("seed");
+    s.publish("main");
+    s.write("p.t", b"p\n");
+    s.write("format.t", b"1\n");
+    let tip = s.stage_commit("p");
+    let tree = s.work_git(&["rev-parse", "HEAD^{tree}"]);
+    let tree_tag = s.tag("treetag", &tree);
+    let tag = s.tag("annotated", &tip);
+    s.stage("refs/tags/treetag");
+    s.stage("refs/tags/annotated");
+    let main = [created(&tip, "refs/heads/main")];
+    let plain = HookEnv::new(None, false, None);
+
+    // Listing a tree fails in import mode and for a tag that points at a tree.
+    let ls_tree = failing_git(&s, "ls-tree");
+    let imported = HookEnv::new(None, true, None);
+    let err = scan(&imported, &main, &ls_tree).unwrap_err();
+    assert_failed(&err, "ls-tree", "import");
+    let err = scan(&plain, &[created(&tree_tag, "refs/tags/treetag")], &ls_tree).unwrap_err();
+    assert_failed(&err, "ls-tree", "tree tag");
+
+    // Reading objects fails after every peel has succeeded: a new blob, the kind's format
+    // file, an annotated tag's message.
+    let batch = failing_batch_git(&s);
+    let err = scan(&plain, &main, &batch).unwrap_err();
+    assert_failed(&err, "cat-file", "new blob");
+    let kind = HookEnv::new(Some("test"), false, None);
+    let err = scan_with(&kind, Some(&rules(Act::Relax)), &main, &batch).unwrap_err();
+    assert_failed(&err, "cat-file", "format file");
+    let err = scan(&plain, &[created(&tag, "refs/tags/annotated")], &batch).unwrap_err();
+    assert_failed(&err, "cat-file", "annotated tag");
+}

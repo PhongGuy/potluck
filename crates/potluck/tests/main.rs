@@ -83,6 +83,7 @@ mod public_api;
 mod push_bookkeeping;
 mod push_check_batch;
 mod push_check_golden;
+mod push_check_spawns;
 mod push_refs;
 mod push_relaxations;
 mod rate_limit;

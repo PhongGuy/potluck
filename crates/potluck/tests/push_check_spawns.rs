@@ -1,0 +1,183 @@
+//! Whole-push bounds on the git children the push check starts.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use potluck::role::Role;
+use potluck::secret_check::git::{Git, RefUpdate};
+use potluck::secret_check::scan::{HookEnv, scan};
+
+use crate::common::APINATA_FORMAT;
+use crate::common::scratch::Scratch;
+
+const ZERO: &str = "0000000000000000000000000000000000000000";
+
+/// An isolated git that appends one line per spawn to `log`.
+fn counting_git(s: &Scratch, log: &Path) -> Git {
+    let iso = s.isolated_git();
+    let script = s.script(
+        "counting-git",
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            iso.display()
+        ),
+    );
+    Git::new(script, Some(s.bare.clone()))
+}
+
+fn spawns(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .map(|t| t.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Runs the isolated git in `cwd` with `input` on stdin; panics on failure, returns stdout.
+fn git_with_input(s: &Scratch, cwd: &Path, args: &[&str], input: &[u8]) -> String {
+    let mut child = Command::new(s.isolated_git())
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Copies every work-tree branch and tag to the server under no ref, then lists them as
+/// created updates in `refs` order.
+fn stage_all(s: &Scratch, refs: &[String]) -> Vec<RefUpdate> {
+    let work = s.work.to_str().unwrap().to_owned();
+    s.bare_git(&[
+        "fetch",
+        "-q",
+        "--no-tags",
+        &work,
+        "+refs/heads/*:refs/staged/heads/*",
+        "+refs/tags/*:refs/staged/tags/*",
+    ]);
+    let staged = s.bare_git(&["for-each-ref", "--format=delete %(refname)", "refs/staged"]);
+    git_with_input(
+        s,
+        &s.bare,
+        &["update-ref", "--stdin"],
+        format!("{staged}\n").as_bytes(),
+    );
+    refs.iter()
+        .map(|name| {
+            let tip = s.work_git(&["rev-parse", name]);
+            RefUpdate::parse_line(format!("{ZERO} {tip} {name}").as_bytes()).unwrap()
+        })
+        .collect()
+}
+
+/// One new commit (README, the Apinata format file) with `annotated` annotated and `light`
+/// lightweight tags and `branches` branches (main among them) on it, via one fast-import.
+fn many_refs_on_one_commit(
+    s: &Scratch,
+    annotated: usize,
+    light: usize,
+    branches: usize,
+) -> Vec<RefUpdate> {
+    let format = String::from_utf8_lossy(APINATA_FORMAT);
+    let mut stream = format!(
+        "commit refs/heads/main\nmark :1\ncommitter Test <test@example.invalid> 0 +0000\ndata 2\nc\nM 644 inline README\ndata 2\nr\nM 644 inline opencollection.yml\ndata {}\n{format}\n",
+        format.len()
+    );
+    for i in 0..annotated {
+        let msg = format!("t{i}");
+        stream.push_str(&format!(
+            "tag a{i}\nfrom :1\ntagger Test <test@example.invalid> 0 +0000\ndata {}\n{msg}\n",
+            msg.len()
+        ));
+    }
+    git_with_input(s, &s.work, &["fast-import", "--quiet"], stream.as_bytes());
+    let tip = s.work_git(&["rev-parse", "main"]);
+    let mut lines = String::new();
+    let mut refs = vec!["refs/heads/main".to_owned()];
+    for i in 1..branches {
+        lines.push_str(&format!("create refs/heads/b{i} {tip}\n"));
+        refs.push(format!("refs/heads/b{i}"));
+    }
+    refs.extend((0..annotated).map(|i| format!("refs/tags/a{i}")));
+    for i in 0..light {
+        lines.push_str(&format!("create refs/tags/l{i} {tip}\n"));
+        refs.push(format!("refs/tags/l{i}"));
+    }
+    git_with_input(s, &s.work, &["update-ref", "--stdin"], lines.as_bytes());
+    stage_all(s, &refs)
+}
+
+#[test]
+fn six_hundred_and_fifty_refs_on_one_commit_start_at_most_twelve_git_children() {
+    let s = Scratch::new();
+    let updates = many_refs_on_one_commit(&s, 300, 300, 50);
+    assert_eq!(updates.len(), 650);
+    let env = HookEnv::new(Some("apinata"), false, None)
+        .with_role(Role::Write)
+        .with_default_branch("main");
+    let log = s.dir.path().join("spawns.log");
+    let found = scan(&env, &updates, &counting_git(&s, &log)).unwrap();
+    assert!(found.is_empty(), "{found:?}");
+    let n = spawns(&log).len();
+    assert!(n <= 12, "{n} spawns: {:?}", spawns(&log));
+}
+
+#[test]
+fn tags_on_three_hundred_new_commits_start_at_most_two_per_ref_and_twelve() {
+    let s = Scratch::new();
+    let mut stream = String::new();
+    for i in 1..=300 {
+        let from = if i == 1 {
+            String::new()
+        } else {
+            format!("from :{}\n", i - 1)
+        };
+        stream.push_str(&format!(
+            "commit refs/heads/main\nmark :{i}\ncommitter Test <test@example.invalid> {i} +0000\ndata 2\nc\n{from}M 644 inline n.txt\ndata {}\n{i}\n",
+            format!("{i}").len()
+        ));
+    }
+    for i in 1..=300 {
+        stream.push_str(&format!(
+            "tag t{i}\nfrom :{i}\ntagger Test <test@example.invalid> 0 +0000\ndata 2\nt\n"
+        ));
+    }
+    git_with_input(&s, &s.work, &["fast-import", "--quiet"], stream.as_bytes());
+    let refs: Vec<String> = (1..=300).map(|i| format!("refs/tags/t{i}")).collect();
+    let updates = stage_all(&s, &refs);
+    let log = s.dir.path().join("spawns.log");
+    let found = scan(
+        &HookEnv::new(None, false, None),
+        &updates,
+        &counting_git(&s, &log),
+    )
+    .unwrap();
+    assert!(found.is_empty(), "{found:?}");
+    let n = spawns(&log).len();
+    assert!(n <= 2 * 300 + 12, "{n} spawns");
+}
+
+#[test]
+fn an_import_of_three_hundred_tags_on_one_commit_starts_at_most_eight_git_children() {
+    let s = Scratch::new();
+    let updates = many_refs_on_one_commit(&s, 300, 0, 1);
+    let env = HookEnv::new(Some("apinata"), true, None);
+    let log = s.dir.path().join("spawns.log");
+    assert!(
+        scan(&env, &updates, &counting_git(&s, &log))
+            .unwrap()
+            .is_empty()
+    );
+    let n = spawns(&log).len();
+    assert!(n <= 8, "{n} spawns: {:?}", spawns(&log));
+}

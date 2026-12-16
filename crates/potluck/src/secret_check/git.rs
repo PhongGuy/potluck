@@ -341,8 +341,9 @@ impl Git {
     }
 
     /// `rev-list --objects --filter=object:type=tag --filter-provided-objects --stdin --not
-    /// --all` fed `<tip>` and `^<exclude>..`: every annotated tag new to the repository from `tip` down to its target,
-    /// `tip` itself included when it is one; empty when `tip` is a commit, tree or blob.
+    /// --all` fed `<tip>` and `^<exclude>..`: every annotated tag new to the repository from
+    /// `tip` down to its target, `tip` itself included when it is one; empty when `tip` is a
+    /// commit, tree or blob.
     pub fn new_tags(&self, tip: &Sha, exclude: &[Sha]) -> Result<Vec<Sha>, GitCmdError> {
         self.rev_list(
             &[

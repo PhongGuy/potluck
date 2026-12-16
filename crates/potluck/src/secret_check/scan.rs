@@ -223,16 +223,19 @@ pub fn scan_with(
     let mut candidates: HashMap<Sha, Vec<(usize, usize, Vec<u8>)>> = HashMap::new();
     let mut seen: Vec<Sha> = Vec::new();
     let mut seen_set: HashSet<Sha> = HashSet::new();
-    // An import may point many refs at one tip; its tree is listed once.
+    // An import may point many refs at one tip; its tree is listed once, on its first ref, and
+    // freed after its last.
     let mut trees: HashMap<Sha, Vec<Entry>> = HashMap::new();
+    let mut tree_refs: HashMap<Sha, usize> = HashMap::new();
     // A (blob, path) pair is content-checked once, under the first ref that brings it.
     let mut queued: HashSet<(Sha, Vec<u8>)> = HashSet::new();
     // Message candidates in queue order; the map both finds a streamed object's (ref, index)
     // and keeps each object to the first ref that lists it.
     let mut messages: Vec<Sha> = Vec::new();
     let mut message_slots: HashMap<Sha, (usize, usize)> = HashMap::new();
-    // Gather each ref's git answers in stdin order; a commit list's entries come later from
-    // one diff over every list, which `new_commits` keeps disjoint by excluding earlier targets.
+    // Gather each ref's peel, tags and commit list in stdin order; the lists' entries come
+    // from one diff over every list, which `new_commits` keeps disjoint by excluding earlier
+    // targets. Each ref holds only names until the entry phase reaches it.
     let mut gathered = Vec::new();
     let mut lists: Vec<Vec<Sha>> = Vec::new();
     for (ri, update) in updates.iter().enumerate() {
@@ -241,51 +244,58 @@ pub fn scan_with(
         }
         let (target, object) = peels.get(update.new())?;
         let tags = new_tags.chain(update.new())?;
-        let (entries, fresh, commits) = match object {
+        let (source, commits) = match object {
             ObjectType::Commit if !env.is_import() => {
-                // Commits shared with an earlier ref are listed once, under that ref; a blob
-                // counts as new under every ref, since the kind's content rule depends on path.
-                // A target already walked has no commits left once it is excluded, and with no
-                // commits there are no entries for the fresh set to filter.
+                // Commits shared with an earlier ref are listed once, under that ref. A target
+                // already walked has no commits left once it is excluded.
                 let commits = if seen_set.contains(&target) {
                     Vec::new()
                 } else {
                     git.new_commits(&target, &seen)?
                 };
+                seen_set.insert(target.clone());
+                seen.push(target.clone());
+                (Source::History(target), commits)
+            }
+            ObjectType::Commit | ObjectType::Tree => {
+                *tree_refs.entry(target.clone()).or_default() += 1;
+                (Source::Tree(target), Vec::new())
+            }
+            ObjectType::Blob => (Source::Blob(target), Vec::new()),
+        };
+        gathered.push((ri, source, tags));
+        lists.push(commits);
+    }
+    let diffed = git.changed_entries_each(&lists)?;
+    for (((ri, source, tags), commits), diffed) in gathered.into_iter().zip(lists).zip(diffed) {
+        let update = &updates[ri];
+        // A blob counts as new under every ref, since the kind's content rule depends on path;
+        // with no commits there are no entries for the fresh set to filter.
+        let (entries, fresh) = match source {
+            Source::History(target) => {
                 let fresh = if commits.is_empty() {
                     HashSet::new()
                 } else {
                     git.new_objects(&target, &[])?
                 };
-                seen_set.insert(target.clone());
-                seen.push(target);
-                (None, Some(fresh), commits)
+                (diffed, Some(fresh))
             }
-            ObjectType::Commit | ObjectType::Tree => {
-                let entries = match trees.entry(target) {
-                    hash_map::Entry::Occupied(hit) => hit.get().clone(),
-                    hash_map::Entry::Vacant(slot) => {
-                        let listed = git.tree_entries(slot.key())?;
-                        slot.insert(listed).clone()
-                    }
+            Source::Tree(target) => {
+                let left = tree_refs.get_mut(&target).map_or(0, |n| {
+                    *n -= 1;
+                    *n
+                });
+                let listed = match trees.remove(&target) {
+                    Some(listed) => listed,
+                    None => git.tree_entries(&target)?,
                 };
-                (Some(entries), None, Vec::new())
+                if left > 0 {
+                    trees.insert(target, listed.clone());
+                }
+                (listed, None)
             }
-            ObjectType::Blob => (
-                Some(vec![Entry::new(b"/".to_vec(), target)]),
-                None,
-                Vec::new(),
-            ),
+            Source::Blob(target) => (vec![Entry::new(b"/".to_vec(), target)], None),
         };
-        gathered.push((ri, entries, fresh, tags));
-        lists.push(commits);
-    }
-    let diffed = git.changed_entries_each(&lists)?;
-    for (((ri, listed, fresh, tags), commits), diffed) in
-        gathered.into_iter().zip(lists).zip(diffed)
-    {
-        let update = &updates[ri];
-        let entries = listed.unwrap_or(diffed);
         for sha in commits.into_iter().chain(tags) {
             if let hash_map::Entry::Vacant(slot) = message_slots.entry(sha.clone()) {
                 slot.insert((ri, messages.len()));
@@ -574,6 +584,14 @@ struct HitKey {
 struct TipHit {
     entry: usize,
     finding: usize,
+}
+
+/// Where a ref's entries come from in `scan_with`'s entry phase: its new commits' diff, its
+/// target's whole tree, or its target blob alone.
+enum Source {
+    History(Sha),
+    Tree(Sha),
+    Blob(Sha),
 }
 
 /// The kind's view of the pusher's role.

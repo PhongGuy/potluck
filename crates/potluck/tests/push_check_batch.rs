@@ -630,3 +630,54 @@ fn the_format_files_of_a_push_are_two_cat_file_calls() {
     );
     assert_eq!(count(&log, "cat-file --batch"), 3, "{:?}", spawns(&log));
 }
+
+#[test]
+fn a_format_blob_the_read_does_not_return_fails_closed() {
+    use crate::test_rules::{Act, rules};
+    use potluck::secret_check::scan::{ScanError, scan_with};
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    s.commit("seed");
+    s.publish("main");
+    s.write("format.t", b"1\n");
+    s.write("x.txt", b"x\n");
+    let c = s.commit("c");
+    s.git(Some(&s.work), &["branch", "b"]);
+    s.stage("b");
+    let blob = s.blob(&c, "format.t");
+    let loose = s.bare.join("objects").join(&blob[..2]).join(&blob[2..]);
+    assert!(
+        loose.is_file(),
+        "the format blob must be loose: {}",
+        loose.display()
+    );
+    let updates = [created(&c, "refs/heads/b")];
+    let env = HookEnv::new(Some("test"), false, None);
+    let found = scan_with(&env, Some(&rules(Act::Relax)), &updates, &git_for(&s)).unwrap();
+    assert!(found.is_empty(), "a listed format passes: {}", found.len());
+    // The format read alone asks for exactly the format blob; the blob vanishes just before it.
+    let iso = s.isolated_git();
+    let vanish = s.script(
+        "vanish-git",
+        &format!(
+            "if [ \"$1\" = cat-file ] && [ \"$2\" = --batch ]; then\n\
+             input=$(cat)\n\
+             if [ \"$input\" = '{blob}' ]; then rm -f '{}'; fi\n\
+             printf '%s\\n' \"$input\" | '{}' \"$@\"\n\
+             exit $?\n\
+             fi\n\
+             exec '{}' \"$@\"\n",
+            loose.display(),
+            iso.display(),
+            iso.display()
+        ),
+    );
+    let git = Git::new(vanish, Some(s.bare.clone()));
+    let got = scan_with(&env, Some(&rules(Act::Relax)), &updates, &git);
+    assert!(
+        matches!(got, Err(ScanError::Git(_))),
+        "{:?}",
+        got.map(|r| r.len())
+    );
+    assert!(!loose.exists(), "the format read ran");
+}

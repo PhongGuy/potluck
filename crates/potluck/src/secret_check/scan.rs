@@ -781,10 +781,24 @@ fn format_pass(
             wanted.push(sha.clone());
         }
     }
-    let mut bodies: HashMap<Sha, Vec<u8>> = HashMap::with_capacity(wanted.len());
-    git.for_each_blob(&wanted, |sha, b| {
-        bodies.insert(sha.clone(), b.to_vec());
+    // Each blob is judged as it streams, so one body is held at a time; the first rule-set
+    // failure stops judging and fails the pass once the stream ends.
+    let mut versions: HashMap<Sha, Option<String>> = HashMap::with_capacity(wanted.len());
+    let mut failed = None;
+    git.for_each_blob(&wanted, |sha, bytes| {
+        if failed.is_some() {
+            return;
+        }
+        match guarded(|| rules.detect_format(bytes)) {
+            Ok(version) => {
+                versions.insert(sha.clone(), version);
+            }
+            Err(e) => failed = Some(e),
+        }
     })?;
+    if let Some(e) = failed {
+        return Err(e);
+    }
     // A missing file, a directory in its place and a file over the cap all read as no format.
     let mut refused = Vec::new();
     for ((ri, _, file), answer) in deciding.into_iter().zip(found) {
@@ -792,8 +806,7 @@ fn format_pass(
         if let Some((sha, size)) = answer
             && size <= generic::MAX_CONTENT_BYTES
         {
-            let bytes = bodies.get(&sha).ok_or_else(no_size)?;
-            version = guarded(|| rules.detect_format(bytes))?;
+            version = versions.get(&sha).ok_or_else(no_size)?.clone();
         }
         let formats = guarded(|| rules.formats())?;
         if version.is_some_and(|v| formats.contains(&v.as_str())) {

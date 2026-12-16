@@ -245,30 +245,39 @@ impl Git {
     /// `cat-file --batch-check` on `<sha>^{}`: the peeled object and its type. A missing
     /// object or a type other than commit, tree or blob is `GitCmdError::Output`.
     pub fn peel(&self, sha: &Sha) -> Result<(Sha, ObjectType), GitCmdError> {
-        const SUB: &str = "cat-file";
         let out = self.run(
-            SUB,
+            "cat-file",
             &[OsStr::new("--batch-check")],
             Some(format!("{sha}^{{}}\n").into_bytes()),
         )?;
         let text = String::from_utf8_lossy(&out);
-        let line = text.lines().next().unwrap_or_default();
-        let unexpected = || GitCmdError::Output {
-            subcommand: SUB,
-            detail: format!("{line:?}"),
-        };
-        // A found object answers `<sha> <type> <size>`; `<name> missing` has two fields.
-        let [name, kind, _size] = line.split(' ').collect::<Vec<_>>()[..] else {
-            return Err(unexpected());
-        };
-        let kind = match kind {
-            "commit" => ObjectType::Commit,
-            "tree" => ObjectType::Tree,
-            "blob" => ObjectType::Blob,
-            _ => return Err(unexpected()),
-        };
-        let peeled = Sha::parse(name).map_err(|_| unexpected())?;
-        Ok((peeled, kind))
+        peel_line(text.lines().next().unwrap_or_default())
+    }
+
+    /// `cat-file --batch-check` once over `<sha>^{}` for every name, in order: for each name
+    /// exactly what `peel` returns for it, a per-name failure included. A spawn or exit failure,
+    /// or a reply count other than the input count, fails the whole call. Empty input runs no git.
+    pub fn peel_each(&self, shas: &[Sha]) -> Result<Vec<PeelAnswer>, GitCmdError> {
+        const SUB: &str = "cat-file";
+        if shas.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = Vec::with_capacity(shas.len() * 68);
+        for sha in shas {
+            input.extend_from_slice(sha.as_str().as_bytes());
+            input.extend_from_slice(b"^{}\n");
+        }
+        let out = self.run(SUB, &[OsStr::new("--batch-check")], Some(input))?;
+        let text = String::from_utf8_lossy(&out);
+        let lines: Vec<&str> = text.lines().collect();
+        // Replies pair with names by position, so a lost or extra line fails every name.
+        if lines.len() != shas.len() {
+            return Err(GitCmdError::Output {
+                subcommand: SUB,
+                detail: format!("{} replies for {} names", lines.len(), shas.len()),
+            });
+        }
+        Ok(lines.into_iter().map(peel_line).collect())
     }
 
     /// `merge-base --is-ancestor <old> <new>`: whether `old` is reachable from `new`. git
@@ -316,12 +325,14 @@ impl Git {
         }
     }
 
-    /// `rev-list <tip> --not --all <exclude..>`: commits new to the repository.
+    /// `rev-list --stdin --not --all` fed `<tip>` and `^<exclude>..`: commits new to the
+    /// repository.
     pub fn new_commits(&self, tip: &Sha, exclude: &[Sha]) -> Result<Vec<Sha>, GitCmdError> {
         self.rev_list(&[], tip, exclude)
     }
 
-    /// `rev-list --objects <tip> --not --all <exclude..>`: every new object's name.
+    /// `rev-list --objects --stdin --not --all` fed `<tip>` and `^<exclude>..`: every new
+    /// object's name.
     pub fn new_objects(&self, tip: &Sha, exclude: &[Sha]) -> Result<HashSet<Sha>, GitCmdError> {
         Ok(self
             .rev_list(&["--objects"], tip, exclude)?
@@ -329,9 +340,10 @@ impl Git {
             .collect())
     }
 
-    /// `rev-list --objects --filter=object:type=tag --filter-provided-objects <tip> --not --all
-    /// <exclude..>`: every annotated tag new to the repository from `tip` down to its target,
-    /// `tip` itself included when it is one; empty when `tip` is a commit, tree or blob.
+    /// `rev-list --objects --filter=object:type=tag --filter-provided-objects --stdin --not
+    /// --all` fed `<tip>` and `^<exclude>..`: every annotated tag new to the repository from
+    /// `tip` down to its target, `tip` itself included when it is one; empty when `tip` is a
+    /// commit, tree or blob.
     pub fn new_tags(&self, tip: &Sha, exclude: &[Sha]) -> Result<Vec<Sha>, GitCmdError> {
         self.rev_list(
             &[
@@ -344,6 +356,44 @@ impl Git {
         )
     }
 
+    /// `rev-list --objects --filter=object:type=tag --filter-provided-objects --stdin --not
+    /// --all` with `tips` on stdin: every annotated tag new to the repository reachable from any
+    /// tip through tag chains, tips included. Empty input runs no git.
+    pub fn new_tag_set(&self, tips: &[Sha]) -> Result<HashSet<Sha>, GitCmdError> {
+        const SUB: &str = "rev-list";
+        if tips.is_empty() {
+            return Ok(HashSet::new());
+        }
+        // Names read from stdin stay positive; only `--all` is negated.
+        let args = [
+            "--objects",
+            "--filter=object:type=tag",
+            "--filter-provided-objects",
+            "--stdin",
+            "--not",
+            "--all",
+        ]
+        .map(OsStr::new);
+        let out = self.run(SUB, &args, Some(name_lines(tips)))?;
+        Ok(first_tokens(SUB, &out)?.into_iter().collect())
+    }
+
+    /// `cat-file --batch` once over `tags`: each tag's `object` header. Reads any tag size but
+    /// holds at most its header line, never an over-cap message. A missing name, a non-tag or a
+    /// tag whose first header is not `object <sha>` is `GitCmdError::Output`. Empty input runs
+    /// no git.
+    pub fn tag_targets(&self, tags: &[Sha]) -> Result<HashMap<Sha, Sha>, GitCmdError> {
+        let mut targets = HashMap::with_capacity(tags.len());
+        self.batch_stream(tags, |reader, tag| {
+            let Some(target) = read_tag_target(reader, tag)? else {
+                return Ok(false);
+            };
+            targets.insert(tag.clone(), target);
+            Ok(true)
+        })?;
+        Ok(targets)
+    }
+
     /// `diff-tree -r -m --root -z --stdin` over `commits`: each path a commit adds or changes
     /// against each of its parents (a root commit's whole tree), statuses `A`, `M`, `T`;
     /// deletions and mode-160000 entries left out; deduplicated by (path, sha) in first-seen
@@ -353,39 +403,67 @@ impl Git {
         if commits.is_empty() {
             return Ok(Vec::new());
         }
-        let args = ["-r", "-m", "--root", "-z", "--stdin"].map(OsStr::new);
-        let out = self.run(SUB, &args, Some(name_lines(commits)))?;
-        let unexpected = |record: &[u8]| GitCmdError::Output {
-            subcommand: SUB,
-            detail: format!("{:?}", String::from_utf8_lossy(record)),
-        };
-        // Records alternate: a commit name on its own, or an entry header followed by its
-        // path. Without rename detection every header carries exactly one path.
+        let out = self.run(SUB, &DIFF_STDIN.map(OsStr::new), Some(name_lines(commits)))?;
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
-        let mut records = out.split(|&b| b == 0).filter(|r| !r.is_empty());
-        while let Some(record) = records.next() {
-            let Some(header) = record.strip_prefix(b":") else {
-                parse_sha(record).ok_or_else(|| unexpected(record))?;
-                continue;
-            };
-            let path = records.next().ok_or_else(|| unexpected(record))?;
-            let fields: Vec<&[u8]> = header.split(|&b| b == b' ').collect();
-            let [_old_mode, new_mode, _old_sha, new_sha, status] = fields[..] else {
-                return Err(unexpected(record));
-            };
-            if !matches!(status, b"A" | b"M" | b"T") || new_mode == b"160000" {
-                continue;
-            }
-            let entry = Entry::new(
-                path.to_vec(),
-                parse_sha(new_sha).ok_or_else(|| unexpected(record))?,
-            );
-            if seen.insert(entry.clone()) {
+        diff_records(&out, |record| {
+            if let DiffRecord::Entry(entry) = record
+                && seen.insert(entry.clone())
+            {
                 entries.push(entry);
             }
-        }
+            Ok(())
+        })?;
         Ok(entries)
+    }
+
+    /// `diff-tree -r -m --root -z --stdin` once over every list's commits: per list, exactly what
+    /// `changed_entries` returns for that list alone. A commit is fed once and its entries go to
+    /// the first list naming it; a header naming no fed commit is `GitCmdError::Output`. All lists
+    /// empty runs no git.
+    pub fn changed_entries_each(&self, lists: &[Vec<Sha>]) -> Result<Vec<Vec<Entry>>, GitCmdError> {
+        const SUB: &str = "diff-tree";
+        let mut owner: HashMap<&Sha, usize> = HashMap::new();
+        let mut fed = Vec::new();
+        for (li, list) in lists.iter().enumerate() {
+            for commit in list {
+                owner.entry(commit).or_insert_with(|| {
+                    fed.push(commit.clone());
+                    li
+                });
+            }
+        }
+        let mut each: Vec<Vec<Entry>> = vec![Vec::new(); lists.len()];
+        if fed.is_empty() {
+            return Ok(each);
+        }
+        let out = self.run(SUB, &DIFF_STDIN.map(OsStr::new), Some(name_lines(&fed)))?;
+        // Each header routes the entries after it to its commit's list; an entry with no
+        // header before it, or a header git was not fed, fails closed.
+        let mut seen: Vec<HashSet<Entry>> = vec![HashSet::new(); lists.len()];
+        let mut current: Option<usize> = None;
+        diff_records(&out, |record| {
+            let stray = |detail: String| GitCmdError::Output {
+                subcommand: SUB,
+                detail,
+            };
+            match record {
+                DiffRecord::Commit(commit) => {
+                    let li = owner
+                        .get(&commit)
+                        .ok_or_else(|| stray(format!("{:?}", commit.as_str())))?;
+                    current = Some(*li);
+                }
+                DiffRecord::Entry(entry) => {
+                    let li = current.ok_or_else(|| stray(entry.path_lossy()))?;
+                    if seen[li].insert(entry.clone()) {
+                        each[li].push(entry);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(each)
     }
 
     /// `diff-tree -r -z <old> <new>`: every path whose blob differs between the two trees,
@@ -431,28 +509,44 @@ impl Git {
     /// `cat-file --batch-check` on `<rev>:<path>`: the blob there, `None` when the path is
     /// absent or names something other than a blob. A path with a newline cannot be asked.
     pub fn blob_at(&self, rev: &Sha, path: &str) -> Result<Option<Sha>, GitCmdError> {
+        let input = rev_path_line(rev, path)?;
+        let out = self.run("cat-file", &[OsStr::new("--batch-check")], Some(input))?;
+        let line = out.split(|&b| b == b'\n').next().unwrap_or_default();
+        Ok(blob_reply(line)?.map(|(sha, _)| sha))
+    }
+
+    /// `cat-file --batch-check` once over `<rev>:<path>` for every rev: per rev the blob there and
+    /// its size, `None` when the path is absent or names a non-blob. A path with a newline is
+    /// `GitCmdError::Output` before any git runs; a reply count other than the input count, or an
+    /// unreadable line, is `GitCmdError::Output`. Empty input runs no git.
+    pub fn blobs_at(
+        &self,
+        revs: &[Sha],
+        path: &str,
+    ) -> Result<Vec<Option<(Sha, u64)>>, GitCmdError> {
         const SUB: &str = "cat-file";
-        if path.contains('\n') {
+        let mut input = Vec::new();
+        for rev in revs {
+            input.extend_from_slice(&rev_path_line(rev, path)?);
+        }
+        if revs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let out = self.run(SUB, &[OsStr::new("--batch-check")], Some(input))?;
+        let body = out.strip_suffix(b"\n").unwrap_or(&out);
+        let lines: Vec<&[u8]> = if body.is_empty() {
+            Vec::new()
+        } else {
+            body.split(|&b| b == b'\n').collect()
+        };
+        // Replies pair with revs by position, so a lost or extra line fails every rev.
+        if lines.len() != revs.len() {
             return Err(GitCmdError::Output {
                 subcommand: SUB,
-                detail: format!("a path with a newline: {path:?}"),
+                detail: format!("{} replies for {} names", lines.len(), revs.len()),
             });
         }
-        let input = format!("{rev}:{path}\n").into_bytes();
-        let out = self.run(SUB, &[OsStr::new("--batch-check")], Some(input))?;
-        let line = out.split(|&b| b == b'\n').next().unwrap_or_default();
-        // git echoes the asked name before ` missing`, and the path may hold spaces.
-        if line.ends_with(b" missing") {
-            return Ok(None);
-        }
-        match parse_header(line) {
-            Some(Header::Found { sha, kind, .. }) => Ok((kind == b"blob").then_some(sha)),
-            Some(Header::Missing { .. }) => Ok(None),
-            None => Err(GitCmdError::Output {
-                subcommand: SUB,
-                detail: format!("{:?}", String::from_utf8_lossy(line)),
-            }),
-        }
+        lines.into_iter().map(blob_reply).collect()
     }
 
     /// `ls-tree -r -z <rev>`: every blob in the tree (mode 160000 left out); `rev` may be a
@@ -560,6 +654,32 @@ impl Git {
         keep: Keep,
         mut f: impl FnMut(&Sha, &[u8]),
     ) -> Result<(), GitCmdError> {
+        let mut header = Vec::new();
+        let mut body = Vec::new();
+        // One reply per name, in order: a header, then for a found object exactly `size`
+        // bytes and a newline. A body `keep` does not admit is read into the sink, never kept.
+        self.batch_stream(shas, |reader, sha| {
+            header.clear();
+            match read_reply(reader, sha, keep, &mut header, &mut body)? {
+                Reply::Kept => f(sha, &body),
+                Reply::Skipped => {}
+                Reply::Eof => return Ok(false),
+            }
+            Ok(true)
+        })
+    }
+
+    /// Runs `cat-file --batch` over `shas` and calls `read` once per name, in order, to consume
+    /// that name's reply; `read` answers `false` when stdout ended before the reply. An early end
+    /// or a `read` error stops git and fails the call. Empty input runs no git.
+    fn batch_stream(
+        &self,
+        shas: &[Sha],
+        mut read: impl FnMut(
+            &mut BufReader<std::process::ChildStdout>,
+            &Sha,
+        ) -> Result<bool, GitCmdError>,
+    ) -> Result<(), GitCmdError> {
         const SUB: &str = "cat-file";
         if shas.is_empty() {
             return Ok(());
@@ -573,16 +693,10 @@ impl Git {
             });
         };
         let mut reader = BufReader::new(stdout);
-        let mut header = Vec::new();
-        let mut body = Vec::new();
-        // One reply per name, in order: a header, then for a found object exactly `size`
-        // bytes and a newline. A body `keep` does not admit is read into the sink, never kept.
         for sha in shas {
-            header.clear();
-            match read_reply(&mut reader, sha, keep, &mut header, &mut body) {
-                Ok(Reply::Kept) => f(sha, &body),
-                Ok(Reply::Skipped) => {}
-                Ok(Reply::Eof) => {
+            match read(&mut reader, sha) {
+                Ok(true) => {}
+                Ok(false) => {
                     drop(reader);
                     // git quitting early usually means it failed; prefer its own reason.
                     running.finish()?;
@@ -604,8 +718,9 @@ impl Git {
         running.finish()
     }
 
-    /// `rev-list <flags> <tip> --not --all <exclude..>`, keeping the first token of each line:
-    /// with `--objects` a line may carry a path after the name, in any bytes.
+    /// `rev-list <flags> --stdin --not --all` fed `<tip>` and `^<exclude>..`, keeping the first
+    /// token of each line: with `--objects` a line may carry a path after the name, in any
+    /// bytes.
     fn rev_list(
         &self,
         flags: &[&str],
@@ -614,24 +729,19 @@ impl Git {
     ) -> Result<Vec<Sha>, GitCmdError> {
         const SUB: &str = "rev-list";
         let mut args: Vec<&OsStr> = flags.iter().map(OsStr::new).collect();
-        args.push(OsStr::new(tip.as_str()));
-        args.push(OsStr::new("--not"));
-        args.push(OsStr::new("--all"));
-        args.extend(exclude.iter().map(|s| OsStr::new(s.as_str())));
-        let out = self.run(SUB, &args, None)?;
-        out.split(|&b| b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                let name = line.split(|&b| b == b' ').next().unwrap_or_default();
-                std::str::from_utf8(name)
-                    .ok()
-                    .and_then(|hex| Sha::parse(hex).ok())
-                    .ok_or_else(|| GitCmdError::Output {
-                        subcommand: SUB,
-                        detail: format!("{:?}", String::from_utf8_lossy(line)),
-                    })
-            })
-            .collect()
+        args.extend(["--stdin", "--not", "--all"].map(OsStr::new));
+        // Names go on stdin so no exclusion list can pass ARG_MAX; stdin names ignore the
+        // command line's `--not`, so each exclusion carries its own `^`.
+        let mut input = Vec::with_capacity((exclude.len() + 1) * 66);
+        input.extend_from_slice(tip.as_str().as_bytes());
+        input.push(b'\n');
+        for sha in exclude {
+            input.push(b'^');
+            input.extend_from_slice(sha.as_str().as_bytes());
+            input.push(b'\n');
+        }
+        let out = self.run(SUB, &args, Some(input))?;
+        first_tokens(SUB, &out)
     }
 
     /// Starts `git <args>` with stdin, stdout and stderr piped, feeding `input` from its own
@@ -714,6 +824,118 @@ impl Git {
         running.finish()?;
         Ok(out)
     }
+}
+
+/// The `cat-file --batch-check` input line asking for `<rev>:<path>`; a path with a newline
+/// cannot be asked and is `GitCmdError::Output`.
+fn rev_path_line(rev: &Sha, path: &str) -> Result<Vec<u8>, GitCmdError> {
+    if path.contains('\n') {
+        return Err(GitCmdError::Output {
+            subcommand: "cat-file",
+            detail: format!("a path with a newline: {path:?}"),
+        });
+    }
+    Ok(format!("{rev}:{path}\n").into_bytes())
+}
+
+/// One `<rev>:<path>` reply line: the blob and its size, `None` for a missing path or a
+/// non-blob, `GitCmdError::Output` for an unreadable line.
+fn blob_reply(line: &[u8]) -> Result<Option<(Sha, u64)>, GitCmdError> {
+    // git echoes the asked name before ` missing`, and the path may hold spaces.
+    if line.ends_with(b" missing") {
+        return Ok(None);
+    }
+    match parse_header(line) {
+        Some(Header::Found { sha, kind, size }) => Ok((kind == b"blob").then_some((sha, size))),
+        Some(Header::Missing { .. }) => Ok(None),
+        None => Err(GitCmdError::Output {
+            subcommand: "cat-file",
+            detail: format!("{:?}", String::from_utf8_lossy(line)),
+        }),
+    }
+}
+
+/// One name's answer within `peel_each`.
+type PeelAnswer = Result<(Sha, ObjectType), GitCmdError>;
+
+/// One `peel` reply line: `<sha> <type> <size>` for a commit, tree or blob, anything else
+/// (a `missing` line, a tag, a malformed line) is `GitCmdError::Output` naming the line.
+fn peel_line(line: &str) -> Result<(Sha, ObjectType), GitCmdError> {
+    let unexpected = || GitCmdError::Output {
+        subcommand: "cat-file",
+        detail: format!("{line:?}"),
+    };
+    // A found object answers `<sha> <type> <size>`; `<name> missing` has two fields.
+    let [name, kind, _size] = line.split(' ').collect::<Vec<_>>()[..] else {
+        return Err(unexpected());
+    };
+    let kind = match kind {
+        "commit" => ObjectType::Commit,
+        "tree" => ObjectType::Tree,
+        "blob" => ObjectType::Blob,
+        _ => return Err(unexpected()),
+    };
+    let peeled = Sha::parse(name).map_err(|_| unexpected())?;
+    Ok((peeled, kind))
+}
+
+/// The object name opening each non-empty `rev-list` line: with `--objects` a line may carry a
+/// path after the name, in any bytes. A line without a valid name is `GitCmdError::Output`.
+fn first_tokens(subcommand: &'static str, out: &[u8]) -> Result<Vec<Sha>, GitCmdError> {
+    out.split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let name = line.split(|&b| b == b' ').next().unwrap_or_default();
+            parse_sha(name).ok_or_else(|| GitCmdError::Output {
+                subcommand,
+                detail: format!("{:?}", String::from_utf8_lossy(line)),
+            })
+        })
+        .collect()
+}
+
+/// `diff-tree` arguments shared by `changed_entries` and `changed_entries_each`.
+const DIFF_STDIN: [&str; 5] = ["-r", "-m", "--root", "-z", "--stdin"];
+
+/// One record of `diff-tree -r -z --stdin` output, as `diff_records` hands it on.
+enum DiffRecord {
+    Commit(Sha),
+    Entry(Entry),
+}
+
+/// Walks `diff-tree -r -z --stdin` output: each commit-name header, and each path added,
+/// modified or type-changed outside a gitlink; deletions and gitlinks are skipped. A record of
+/// any other shape is `GitCmdError::Output`, as is any error `each` returns.
+fn diff_records(
+    out: &[u8],
+    mut each: impl FnMut(DiffRecord) -> Result<(), GitCmdError>,
+) -> Result<(), GitCmdError> {
+    let unexpected = |record: &[u8]| GitCmdError::Output {
+        subcommand: "diff-tree",
+        detail: format!("{:?}", String::from_utf8_lossy(record)),
+    };
+    // Records alternate: a commit name on its own, or an entry header followed by its path.
+    // Without rename detection every header carries exactly one path.
+    let mut records = out.split(|&b| b == 0).filter(|r| !r.is_empty());
+    while let Some(record) = records.next() {
+        let Some(header) = record.strip_prefix(b":") else {
+            each(DiffRecord::Commit(
+                parse_sha(record).ok_or_else(|| unexpected(record))?,
+            ))?;
+            continue;
+        };
+        let path = records.next().ok_or_else(|| unexpected(record))?;
+        let fields: Vec<&[u8]> = header.split(|&b| b == b' ').collect();
+        let [_old_mode, new_mode, _old_sha, new_sha, status] = fields[..] else {
+            return Err(unexpected(record));
+        };
+        if !matches!(status, b"A" | b"M" | b"T") || new_mode == b"160000" {
+            continue;
+        }
+        let sha = parse_sha(new_sha).ok_or_else(|| unexpected(record))?;
+        each(DiffRecord::Entry(Entry::new(path.to_vec(), sha)))?;
+    }
+    Ok(())
 }
 
 /// One name per line, for a `--stdin` or `--batch` git.
@@ -832,6 +1054,61 @@ fn read_reply(
         return Err(unexpected("truncated object body"));
     }
     Ok(if kept { Reply::Kept } else { Reply::Skipped })
+}
+
+/// Reads the `cat-file --batch` reply for the tag `wanted` and returns the name on its first
+/// header line, `None` when stdout ended first. A tag's first header is always `object <sha>`,
+/// so only that line is bounded and held; the rest of the body goes to the sink.
+fn read_tag_target(reader: &mut impl BufRead, wanted: &Sha) -> Result<Option<Sha>, GitCmdError> {
+    const SUB: &str = "cat-file";
+    let io = |source| GitCmdError::Spawn {
+        subcommand: SUB,
+        source,
+    };
+    let unexpected = |detail: &str| GitCmdError::Output {
+        subcommand: SUB,
+        detail: detail.to_owned(),
+    };
+    let mut header = Vec::new();
+    if (&mut *reader)
+        .take(HEADER_MAX)
+        .read_until(b'\n', &mut header)
+        .map_err(io)?
+        == 0
+    {
+        return Ok(None);
+    }
+    let Some(line) = header.strip_suffix(b"\n") else {
+        return Err(unexpected("unreadable batch header"));
+    };
+    let size = match parse_header(line) {
+        Some(Header::Found { sha, kind, size }) if sha == *wanted && kind == b"tag" => size,
+        Some(Header::Found { sha, .. }) if sha == *wanted => {
+            return Err(unexpected("not a tag"));
+        }
+        Some(Header::Missing { name }) if name == wanted.as_str().as_bytes() => {
+            return Err(unexpected("missing tag"));
+        }
+        Some(_) => return Err(unexpected("batch reply for another object")),
+        None => return Err(unexpected("unreadable batch header")),
+    };
+    let mut body = reader.take(size);
+    let mut first = Vec::new();
+    let held = (&mut body)
+        .take(HEADER_MAX)
+        .read_until(b'\n', &mut first)
+        .map_err(io)? as u64;
+    let target = first
+        .strip_suffix(b"\n")
+        .and_then(|l| l.strip_prefix(b"object "))
+        .and_then(parse_sha)
+        .ok_or_else(|| unexpected("tag without an object header"))?;
+    let rest = std::io::copy(&mut body, &mut std::io::sink()).map_err(io)?;
+    let mut newline = [0u8; 1];
+    if held + rest != size || reader.read_exact(&mut newline).is_err() || newline != *b"\n" {
+        return Err(unexpected("truncated object body"));
+    }
+    Ok(Some(target))
 }
 
 /// A git child with its two helper threads and, under a run limit, its watchdog; `finish`

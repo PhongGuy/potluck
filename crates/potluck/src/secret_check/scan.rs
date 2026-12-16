@@ -211,39 +211,90 @@ pub fn scan_with(
     }
     let kind = GuardedRules(rules);
     let role = kind_role(env.role());
+    let peels = Peels::ask(git, updates)?;
+    let new_tags = if env.is_import() {
+        NewTags::default()
+    } else {
+        NewTags::ask(git, updates, &peels)?
+    };
     // Passes 0 to 5 are path rule, content, message, tip, format and ref protection, so the
     // final sort groups each ref's hits by pass in entry order, then in `check`'s order.
     let mut hits: Vec<(HitKey, Rejection)> = Vec::new();
     let mut candidates: HashMap<Sha, Vec<(usize, usize, Vec<u8>)>> = HashMap::new();
     let mut seen: Vec<Sha> = Vec::new();
+    let mut seen_set: HashSet<Sha> = HashSet::new();
+    // An import may point many refs at one tip; its tree is listed once, on its first ref, and
+    // freed after its last.
+    let mut trees: HashMap<Sha, Vec<Entry>> = HashMap::new();
+    let mut tree_refs: HashMap<Sha, usize> = HashMap::new();
     // A (blob, path) pair is content-checked once, under the first ref that brings it.
     let mut queued: HashSet<(Sha, Vec<u8>)> = HashSet::new();
     // Message candidates in queue order; the map both finds a streamed object's (ref, index)
     // and keeps each object to the first ref that lists it.
     let mut messages: Vec<Sha> = Vec::new();
     let mut message_slots: HashMap<Sha, (usize, usize)> = HashMap::new();
+    // Gather each ref's peel, tags and commit list in stdin order; the lists' entries come
+    // from one diff over every list, which `new_commits` keeps disjoint by excluding earlier
+    // targets. Each ref holds only names until the entry phase reaches it.
+    let mut gathered = Vec::new();
+    let mut lists: Vec<Vec<Sha>> = Vec::new();
     for (ri, update) in updates.iter().enumerate() {
         if update.is_delete() {
             continue;
         }
-        let (target, object) = git.peel(update.new())?;
-        let tags = if env.is_import() {
-            Vec::new()
-        } else {
-            git.new_tags(update.new(), &seen)?
-        };
-        let (entries, fresh, commits) = match object {
+        let (target, object) = peels.get(update.new())?;
+        let tags = new_tags.chain(update.new())?;
+        let (source, commits) = match object {
             ObjectType::Commit if !env.is_import() => {
-                // Commits shared with an earlier ref are listed once, under that ref; a blob
-                // counts as new under every ref, since the kind's content rule depends on path.
-                let commits = git.new_commits(&target, &seen)?;
-                let fresh = git.new_objects(&target, &[])?;
-                let entries = git.changed_entries(&commits)?;
-                seen.push(target);
-                (entries, Some(fresh), commits)
+                // Commits shared with an earlier ref are listed once, under that ref. A target
+                // already walked has no commits left once it is excluded.
+                let commits = if seen_set.contains(&target) {
+                    Vec::new()
+                } else {
+                    git.new_commits(&target, &seen)?
+                };
+                seen_set.insert(target.clone());
+                seen.push(target.clone());
+                (Source::History(target), commits)
             }
-            ObjectType::Commit | ObjectType::Tree => (git.tree_entries(&target)?, None, Vec::new()),
-            ObjectType::Blob => (vec![Entry::new(b"/".to_vec(), target)], None, Vec::new()),
+            ObjectType::Commit | ObjectType::Tree => {
+                *tree_refs.entry(target.clone()).or_default() += 1;
+                (Source::Tree(target), Vec::new())
+            }
+            ObjectType::Blob => (Source::Blob(target), Vec::new()),
+        };
+        gathered.push((ri, source, tags));
+        lists.push(commits);
+    }
+    let diffed = git.changed_entries_each(&lists)?;
+    for (((ri, source, tags), commits), diffed) in gathered.into_iter().zip(lists).zip(diffed) {
+        let update = &updates[ri];
+        // A blob counts as new under every ref, since the kind's content rule depends on path;
+        // with no commits there are no entries for the fresh set to filter.
+        let (entries, fresh) = match source {
+            Source::History(target) => {
+                let fresh = if commits.is_empty() {
+                    HashSet::new()
+                } else {
+                    git.new_objects(&target, &[])?
+                };
+                (diffed, Some(fresh))
+            }
+            Source::Tree(target) => {
+                let left = tree_refs.get_mut(&target).map_or(0, |n| {
+                    *n -= 1;
+                    *n
+                });
+                let listed = match trees.remove(&target) {
+                    Some(listed) => listed,
+                    None => git.tree_entries(&target)?,
+                };
+                if left > 0 {
+                    trees.insert(target, listed.clone());
+                }
+                (listed, None)
+            }
+            Source::Blob(target) => (vec![Entry::new(b"/".to_vec(), target)], None),
         };
         for sha in commits.into_iter().chain(tags) {
             if let hash_map::Entry::Vacant(slot) = message_slots.entry(sha.clone()) {
@@ -314,18 +365,16 @@ pub fn scan_with(
     }
     // Only the server names a kind, so a rule set injected without one is never format-checked.
     if env.kind().is_some() {
-        for (ri, update) in updates.iter().enumerate() {
-            if let Some(r) = format_pass(kind, update, diffs[ri].as_deref(), git)? {
-                hits.push((
-                    HitKey {
-                        ref_index: ri,
-                        pass: 4,
-                        entry: 0,
-                        finding: 0,
-                    },
-                    r,
-                ));
-            }
+        for (ri, r) in format_pass(kind, updates, &diffs, &peels, git)? {
+            hits.push((
+                HitKey {
+                    ref_index: ri,
+                    pass: 4,
+                    entry: 0,
+                    finding: 0,
+                },
+                r,
+            ));
         }
     }
     // An admin may rewrite or omit the default branch and write any ref, so none of these
@@ -537,6 +586,14 @@ struct TipHit {
     finding: usize,
 }
 
+/// Where a ref's entries come from in `scan_with`'s entry phase: its new commits' diff, its
+/// target's whole tree, or its target blob alone.
+enum Source {
+    History(Sha),
+    Tree(Sha),
+    Blob(Sha),
+}
+
 /// The kind's view of the pusher's role.
 fn kind_role(role: AccessRole) -> Role {
     match role {
@@ -682,55 +739,203 @@ fn judge_tip_batch(
     Ok(())
 }
 
-/// Judges the workspace format at one update's new tip: `None` when the format file holds a
-/// version the rule set lists, else a `format_unsupported` rejection at the format file. Only a
-/// created ref (or one whose old value is not a commit) and an update whose tip diff lists the
-/// format file are judged; a delete, a tree or blob target and a push without a rule set are not.
-/// `diff` is the update's `ref_tip_diff`.
+/// Judges the workspace format at each update's new tip, in update order: a ref whose format
+/// file holds a version the rule set lists passes, any other gets a `format_unsupported`
+/// rejection at the format file. Only a created ref (or one whose old value is not a commit) and
+/// an update whose tip diff lists the format file are judged; a delete, a tree or blob target and
+/// a push without a rule set are not. `diffs` holds each update's `ref_tip_diff`.
 fn format_pass(
     kind: GuardedRules<'_>,
-    update: &RefUpdate,
-    diff: Option<&[TipEntry]>,
+    updates: &[RefUpdate],
+    diffs: &[Option<Vec<TipEntry>>],
+    peels: &Peels,
     git: &Git,
-) -> Result<Option<Rejection>, ScanError> {
-    let Some(rules) = kind.0 else { return Ok(None) };
-    if update.is_delete() {
-        return Ok(None);
+) -> Result<Vec<(usize, Rejection)>, ScanError> {
+    let Some(rules) = kind.0 else {
+        return Ok(Vec::new());
+    };
+    // Decide which refs are judged, asking the rule set for the file once per such ref.
+    let mut deciding: Vec<(usize, Sha, &'static str)> = Vec::new();
+    for (ri, update) in updates.iter().enumerate() {
+        if update.is_delete() {
+            continue;
+        }
+        let (new, new_type) = peels.get(update.new())?;
+        if new_type != ObjectType::Commit {
+            continue;
+        }
+        let file = guarded(|| rules.format_file())?;
+        // An update that leaves the file alone keeps the format it was accepted with before.
+        if diffs[ri]
+            .as_deref()
+            .is_some_and(|d| !d.iter().any(|e| e.path() == file.as_bytes()))
+        {
+            continue;
+        }
+        deciding.push((ri, new, file));
     }
-    let (new, new_type) = git.peel(update.new())?;
-    if new_type != ObjectType::Commit {
-        return Ok(None);
-    }
-    let file = guarded(|| rules.format_file())?;
-    // An update that leaves the file alone keeps the format it was accepted with before.
-    if diff.is_some_and(|d| !d.iter().any(|e| e.path() == file.as_bytes())) {
-        return Ok(None);
-    }
-    // A missing file, a directory in its place and a file over the cap all read as no format.
-    let mut version = None;
-    if let Some(sha) = git.blob_at(&new, file)? {
-        let shas = std::slice::from_ref(&sha);
-        match git.blob_sizes(shas)?.get(&sha) {
-            Some(&n) if n <= generic::MAX_CONTENT_BYTES => {
-                let mut bytes = None;
-                git.for_each_blob(shas, |_, b| bytes = Some(b.to_vec()))?;
-                let bytes = bytes.ok_or_else(no_size)?;
-                version = guarded(|| rules.detect_format(&bytes))?;
-            }
-            Some(_) => {}
-            None => return Err(no_size()),
+    // Look every judged tip's file up in one batch per distinct path, then read each distinct
+    // blob at or under the cap once.
+    let mut found: Vec<Option<(Sha, u64)>> = vec![None; deciding.len()];
+    let mut paths: Vec<&'static str> = Vec::new();
+    for &(_, _, file) in &deciding {
+        if !paths.contains(&file) {
+            paths.push(file);
         }
     }
-    let formats = guarded(|| rules.formats())?;
-    if version.is_some_and(|v| formats.contains(&v.as_str())) {
-        return Ok(None);
+    for path in paths {
+        let at: Vec<usize> = (0..deciding.len())
+            .filter(|&i| deciding[i].2 == path)
+            .collect();
+        let revs: Vec<Sha> = at.iter().map(|&i| deciding[i].1.clone()).collect();
+        for (i, answer) in at.into_iter().zip(git.blobs_at(&revs, path)?) {
+            found[i] = answer;
+        }
     }
-    let finding = Finding::new(Code::FormatUnsupported, "format_unsupported", file);
-    Ok(Some(Rejection::new(
-        update.name(),
-        file.as_bytes(),
-        finding,
-    )))
+    let mut wanted: Vec<Sha> = Vec::new();
+    let mut distinct: HashSet<&Sha> = HashSet::new();
+    for (sha, size) in found.iter().flatten() {
+        if *size <= generic::MAX_CONTENT_BYTES && distinct.insert(sha) {
+            wanted.push(sha.clone());
+        }
+    }
+    // Each blob is judged as it streams, so one body is held at a time; the first rule-set
+    // failure stops judging and fails the pass once the stream ends.
+    let mut versions: HashMap<Sha, Option<String>> = HashMap::with_capacity(wanted.len());
+    let mut failed = None;
+    git.for_each_blob(&wanted, |sha, bytes| {
+        if failed.is_some() {
+            return;
+        }
+        match guarded(|| rules.detect_format(bytes)) {
+            Ok(version) => {
+                versions.insert(sha.clone(), version);
+            }
+            Err(e) => failed = Some(e),
+        }
+    })?;
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    // A missing file, a directory in its place and a file over the cap all read as no format.
+    let mut refused = Vec::new();
+    for ((ri, _, file), answer) in deciding.into_iter().zip(found) {
+        let mut version = None;
+        if let Some((sha, size)) = answer
+            && size <= generic::MAX_CONTENT_BYTES
+        {
+            version = versions.get(&sha).ok_or_else(no_size)?.clone();
+        }
+        let formats = guarded(|| rules.formats())?;
+        if version.is_some_and(|v| formats.contains(&v.as_str())) {
+            continue;
+        }
+        let finding = Finding::new(Code::FormatUnsupported, "format_unsupported", file);
+        refused.push((
+            ri,
+            Rejection::new(updates[ri].name(), file.as_bytes(), finding),
+        ));
+    }
+    Ok(refused)
+}
+
+/// The peel of every non-delete update's new value, asked of git once per push. A name's own
+/// failure is kept and raised at the first ref that reads it, where a per-ref peel would fail.
+struct Peels(HashMap<Sha, KeptPeel>);
+
+/// A peel, or the subcommand and detail of its failure, rebuilt on each read.
+type KeptPeel = Result<(Sha, ObjectType), (&'static str, String)>;
+
+impl Peels {
+    fn ask(git: &Git, updates: &[RefUpdate]) -> Result<Peels, ScanError> {
+        let mut names: Vec<Sha> = Vec::new();
+        let mut distinct: HashSet<&Sha> = HashSet::new();
+        for update in updates.iter().filter(|u| !u.is_delete()) {
+            if distinct.insert(update.new()) {
+                names.push(update.new().clone());
+            }
+        }
+        let answers = git.peel_each(&names)?;
+        let mut map = HashMap::with_capacity(names.len());
+        for (name, answer) in names.into_iter().zip(answers) {
+            // A per-name failure is only ever an unreadable reply line; anything else fails now.
+            let kept = match answer {
+                Ok(peeled) => Ok(peeled),
+                Err(GitCmdError::Output { subcommand, detail }) => Err((subcommand, detail)),
+                Err(other) => return Err(ScanError::Git(other)),
+            };
+            map.insert(name, kept);
+        }
+        Ok(Peels(map))
+    }
+
+    /// The peel of `sha`, which must be one of the asked names; any other fails closed.
+    fn get(&self, sha: &Sha) -> Result<(Sha, ObjectType), ScanError> {
+        match self.0.get(sha) {
+            Some(Ok(peeled)) => Ok(peeled.clone()),
+            Some(Err((subcommand, detail))) => Err(ScanError::Git(GitCmdError::Output {
+                subcommand,
+                detail: detail.clone(),
+            })),
+            None => Err(ScanError::Git(GitCmdError::Output {
+                subcommand: "cat-file",
+                detail: "no peel for a pushed tip".to_owned(),
+            })),
+        }
+    }
+}
+
+/// Every annotated tag new to the repository behind the push's annotated tips, and each one's
+/// target, asked of git once per push. A ref's new tags are the prefix of its tag chain that
+/// lies in the set, which is what a per-ref `new_tags` lists, in the same order.
+#[derive(Default)]
+struct NewTags {
+    set: HashSet<Sha>,
+    targets: HashMap<Sha, Sha>,
+}
+
+impl NewTags {
+    /// Asks only for tips that peel to another object; a tip that is not a tag has no new tags.
+    fn ask(git: &Git, updates: &[RefUpdate], peels: &Peels) -> Result<NewTags, ScanError> {
+        let mut tips: Vec<Sha> = Vec::new();
+        let mut distinct: HashSet<&Sha> = HashSet::new();
+        for update in updates.iter().filter(|u| !u.is_delete()) {
+            if let Some(Ok((target, _))) = peels.0.get(update.new())
+                && target != update.new()
+                && distinct.insert(update.new())
+            {
+                tips.push(update.new().clone());
+            }
+        }
+        let set = git.new_tag_set(&tips)?;
+        let names: Vec<Sha> = set.iter().cloned().collect();
+        let targets = git.tag_targets(&names)?;
+        Ok(NewTags { set, targets })
+    }
+
+    /// The new tags from `tip` down its chain, tip first. The walk is bounded by the set's size,
+    /// so a broken answer fails closed instead of looping.
+    fn chain(&self, tip: &Sha) -> Result<Vec<Sha>, ScanError> {
+        let broken = |detail: &str| {
+            ScanError::Git(GitCmdError::Output {
+                subcommand: "cat-file",
+                detail: detail.to_owned(),
+            })
+        };
+        let mut chain = Vec::new();
+        let mut at = tip;
+        while self.set.contains(at) {
+            if chain.len() == self.set.len() {
+                return Err(broken("tag chain loops"));
+            }
+            chain.push(at.clone());
+            at = self
+                .targets
+                .get(at)
+                .ok_or_else(|| broken("no target for a new tag"))?;
+        }
+        Ok(chain)
+    }
 }
 
 /// Every blob a pass reads is one git has just named, so a missing size or body fails closed.

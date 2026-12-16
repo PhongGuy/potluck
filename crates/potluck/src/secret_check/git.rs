@@ -508,28 +508,44 @@ impl Git {
     /// `cat-file --batch-check` on `<rev>:<path>`: the blob there, `None` when the path is
     /// absent or names something other than a blob. A path with a newline cannot be asked.
     pub fn blob_at(&self, rev: &Sha, path: &str) -> Result<Option<Sha>, GitCmdError> {
+        let input = rev_path_line(rev, path)?;
+        let out = self.run("cat-file", &[OsStr::new("--batch-check")], Some(input))?;
+        let line = out.split(|&b| b == b'\n').next().unwrap_or_default();
+        Ok(blob_reply(line)?.map(|(sha, _)| sha))
+    }
+
+    /// `cat-file --batch-check` once over `<rev>:<path>` for every rev: per rev the blob there and
+    /// its size, `None` when the path is absent or names a non-blob. A path with a newline is
+    /// `GitCmdError::Output` before any git runs; a reply count other than the input count, or an
+    /// unreadable line, is `GitCmdError::Output`. Empty input runs no git.
+    pub fn blobs_at(
+        &self,
+        revs: &[Sha],
+        path: &str,
+    ) -> Result<Vec<Option<(Sha, u64)>>, GitCmdError> {
         const SUB: &str = "cat-file";
-        if path.contains('\n') {
+        let mut input = Vec::new();
+        for rev in revs {
+            input.extend_from_slice(&rev_path_line(rev, path)?);
+        }
+        if revs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let out = self.run(SUB, &[OsStr::new("--batch-check")], Some(input))?;
+        let body = out.strip_suffix(b"\n").unwrap_or(&out);
+        let lines: Vec<&[u8]> = if body.is_empty() {
+            Vec::new()
+        } else {
+            body.split(|&b| b == b'\n').collect()
+        };
+        // Replies pair with revs by position, so a lost or extra line fails every rev.
+        if lines.len() != revs.len() {
             return Err(GitCmdError::Output {
                 subcommand: SUB,
-                detail: format!("a path with a newline: {path:?}"),
+                detail: format!("{} replies for {} names", lines.len(), revs.len()),
             });
         }
-        let input = format!("{rev}:{path}\n").into_bytes();
-        let out = self.run(SUB, &[OsStr::new("--batch-check")], Some(input))?;
-        let line = out.split(|&b| b == b'\n').next().unwrap_or_default();
-        // git echoes the asked name before ` missing`, and the path may hold spaces.
-        if line.ends_with(b" missing") {
-            return Ok(None);
-        }
-        match parse_header(line) {
-            Some(Header::Found { sha, kind, .. }) => Ok((kind == b"blob").then_some(sha)),
-            Some(Header::Missing { .. }) => Ok(None),
-            None => Err(GitCmdError::Output {
-                subcommand: SUB,
-                detail: format!("{:?}", String::from_utf8_lossy(line)),
-            }),
-        }
+        lines.into_iter().map(blob_reply).collect()
     }
 
     /// `ls-tree -r -z <rev>`: every blob in the tree (mode 160000 left out); `rev` may be a
@@ -806,6 +822,35 @@ impl Git {
         }
         running.finish()?;
         Ok(out)
+    }
+}
+
+/// The `cat-file --batch-check` input line asking for `<rev>:<path>`; a path with a newline
+/// cannot be asked and is `GitCmdError::Output`.
+fn rev_path_line(rev: &Sha, path: &str) -> Result<Vec<u8>, GitCmdError> {
+    if path.contains('\n') {
+        return Err(GitCmdError::Output {
+            subcommand: "cat-file",
+            detail: format!("a path with a newline: {path:?}"),
+        });
+    }
+    Ok(format!("{rev}:{path}\n").into_bytes())
+}
+
+/// One `<rev>:<path>` reply line: the blob and its size, `None` for a missing path or a
+/// non-blob, `GitCmdError::Output` for an unreadable line.
+fn blob_reply(line: &[u8]) -> Result<Option<(Sha, u64)>, GitCmdError> {
+    // git echoes the asked name before ` missing`, and the path may hold spaces.
+    if line.ends_with(b" missing") {
+        return Ok(None);
+    }
+    match parse_header(line) {
+        Some(Header::Found { sha, kind, size }) => Ok((kind == b"blob").then_some((sha, size))),
+        Some(Header::Missing { .. }) => Ok(None),
+        None => Err(GitCmdError::Output {
+            subcommand: "cat-file",
+            detail: format!("{:?}", String::from_utf8_lossy(line)),
+        }),
     }
 }
 

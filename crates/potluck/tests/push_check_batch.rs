@@ -500,3 +500,133 @@ fn the_entries_of_a_push_are_one_diff_tree_call() {
         .count();
     assert_eq!(diffs, 1, "{:?}", spawns(&log));
 }
+
+#[test]
+fn blobs_at_matches_blob_at_and_blob_sizes() {
+    let s = Scratch::new();
+    s.write("d d/f g", b"spaced\n");
+    s.write("f.t", b"1\n");
+    let present = s.commit("present");
+    s.remove("f.t");
+    let absent = s.commit("absent");
+    s.write("f.t/inner", b"1\n");
+    let dir = s.commit("dir");
+    std::fs::remove_dir_all(s.work.join("f.t")).unwrap();
+    s.write("f.t", &vec![b'1'; 1024 * 1024 + 1]);
+    let big = s.commit("big");
+    s.stage("main");
+    let plain = git_for(&s);
+    let revs = [sha(&present), sha(&absent), sha(&dir), sha(&big)];
+    let log = s.dir.path().join("spawns.log");
+    let git = counting_git(&s, &log);
+    for path in ["f.t", "d d/f g"] {
+        let got = git.blobs_at(&revs, path).unwrap();
+        let want: Vec<Option<(Sha, u64)>> = revs
+            .iter()
+            .map(|rev| {
+                plain.blob_at(rev, path).unwrap().map(|blob| {
+                    let size = plain.blob_sizes(std::slice::from_ref(&blob)).unwrap()[&blob];
+                    (blob, size)
+                })
+            })
+            .collect();
+        assert_eq!(got, want, "{path}");
+    }
+    assert_eq!(spawns(&log).len(), 2, "one call per path");
+    let err = git.blobs_at(&revs, "a\nb").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GitCmdError::Output {
+                subcommand: "cat-file",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(git.blobs_at(&[], "f.t").unwrap().is_empty());
+    assert_eq!(
+        spawns(&log).len(),
+        2,
+        "no git for a newline path or empty input"
+    );
+}
+
+#[test]
+fn blobs_at_fails_closed_on_a_short_reply() {
+    let s = Scratch::new();
+    s.write("f.t", b"1\n");
+    let one = s.commit("one");
+    s.write("f.t", b"2\n");
+    let two = s.commit("two");
+    s.stage("main");
+    let iso = s.isolated_git();
+    let short = s.script(
+        "short-git",
+        &format!(
+            "if [ \"$1\" = cat-file ]; then '{}' \"$@\" | head -n 1; exit 0; fi\nexec '{}' \"$@\"\n",
+            iso.display(),
+            iso.display()
+        ),
+    );
+    let git = Git::new(short, Some(s.bare.clone()));
+    let err = git.blobs_at(&[sha(&one), sha(&two)], "f.t").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GitCmdError::Output {
+                subcommand: "cat-file",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn the_format_files_of_a_push_are_two_cat_file_calls() {
+    use crate::test_rules::{Act, rules};
+    use potluck::secret_check::scan::scan_with;
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    s.commit("seed");
+    s.publish("main");
+    let mut updates = Vec::new();
+    for i in 0..10 {
+        s.write("format.t", if i == 9 { b"2\n" } else { b"1\n" });
+        s.write(&format!("f{i}.txt"), b"x\n");
+        let c = s.commit(&format!("c{i}"));
+        s.git(Some(&s.work), &["branch", &format!("b{i}")]);
+        s.stage(&format!("b{i}"));
+        updates.push(created(&c, &format!("refs/heads/b{i}")));
+    }
+    let log = s.dir.path().join("spawns.log");
+    let env = HookEnv::new(Some("test"), false, None);
+    let found = scan_with(
+        &env,
+        Some(&rules(Act::Relax)),
+        &updates,
+        &counting_git(&s, &log),
+    )
+    .unwrap();
+    let rows: Vec<String> = found
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {} {}",
+                String::from_utf8_lossy(r.ref_name()),
+                String::from_utf8_lossy(r.path()),
+                r.finding().rule()
+            )
+        })
+        .collect();
+    assert_eq!(rows, ["refs/heads/b9 format.t format_unsupported"]);
+    // Peel, content sizes, format lookup; content read, messages, format read.
+    assert_eq!(
+        count(&log, "cat-file --batch-check"),
+        3,
+        "{:?}",
+        spawns(&log)
+    );
+    assert_eq!(count(&log, "cat-file --batch"), 3, "{:?}", spawns(&log));
+}

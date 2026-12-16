@@ -355,18 +355,16 @@ pub fn scan_with(
     }
     // Only the server names a kind, so a rule set injected without one is never format-checked.
     if env.kind().is_some() {
-        for (ri, update) in updates.iter().enumerate() {
-            if let Some(r) = format_pass(kind, update, diffs[ri].as_deref(), &peels, git)? {
-                hits.push((
-                    HitKey {
-                        ref_index: ri,
-                        pass: 4,
-                        entry: 0,
-                        finding: 0,
-                    },
-                    r,
-                ));
-            }
+        for (ri, r) in format_pass(kind, updates, &diffs, &peels, git)? {
+            hits.push((
+                HitKey {
+                    ref_index: ri,
+                    pass: 4,
+                    entry: 0,
+                    finding: 0,
+                },
+                r,
+            ));
         }
     }
     // An admin may rewrite or omit the default branch and write any ref, so none of these
@@ -723,56 +721,91 @@ fn judge_tip_batch(
     Ok(())
 }
 
-/// Judges the workspace format at one update's new tip: `None` when the format file holds a
-/// version the rule set lists, else a `format_unsupported` rejection at the format file. Only a
-/// created ref (or one whose old value is not a commit) and an update whose tip diff lists the
-/// format file are judged; a delete, a tree or blob target and a push without a rule set are not.
-/// `diff` is the update's `ref_tip_diff`.
+/// Judges the workspace format at each update's new tip, in update order: a ref whose format
+/// file holds a version the rule set lists passes, any other gets a `format_unsupported`
+/// rejection at the format file. Only a created ref (or one whose old value is not a commit) and
+/// an update whose tip diff lists the format file are judged; a delete, a tree or blob target and
+/// a push without a rule set are not. `diffs` holds each update's `ref_tip_diff`.
 fn format_pass(
     kind: GuardedRules<'_>,
-    update: &RefUpdate,
-    diff: Option<&[TipEntry]>,
+    updates: &[RefUpdate],
+    diffs: &[Option<Vec<TipEntry>>],
     peels: &Peels,
     git: &Git,
-) -> Result<Option<Rejection>, ScanError> {
-    let Some(rules) = kind.0 else { return Ok(None) };
-    if update.is_delete() {
-        return Ok(None);
+) -> Result<Vec<(usize, Rejection)>, ScanError> {
+    let Some(rules) = kind.0 else {
+        return Ok(Vec::new());
+    };
+    // Decide which refs are judged, asking the rule set for the file once per such ref.
+    let mut deciding: Vec<(usize, Sha, &'static str)> = Vec::new();
+    for (ri, update) in updates.iter().enumerate() {
+        if update.is_delete() {
+            continue;
+        }
+        let (new, new_type) = peels.get(update.new())?;
+        if new_type != ObjectType::Commit {
+            continue;
+        }
+        let file = guarded(|| rules.format_file())?;
+        // An update that leaves the file alone keeps the format it was accepted with before.
+        if diffs[ri]
+            .as_deref()
+            .is_some_and(|d| !d.iter().any(|e| e.path() == file.as_bytes()))
+        {
+            continue;
+        }
+        deciding.push((ri, new, file));
     }
-    let (new, new_type) = peels.get(update.new())?;
-    if new_type != ObjectType::Commit {
-        return Ok(None);
-    }
-    let file = guarded(|| rules.format_file())?;
-    // An update that leaves the file alone keeps the format it was accepted with before.
-    if diff.is_some_and(|d| !d.iter().any(|e| e.path() == file.as_bytes())) {
-        return Ok(None);
-    }
-    // A missing file, a directory in its place and a file over the cap all read as no format.
-    let mut version = None;
-    if let Some(sha) = git.blob_at(&new, file)? {
-        let shas = std::slice::from_ref(&sha);
-        match git.blob_sizes(shas)?.get(&sha) {
-            Some(&n) if n <= generic::MAX_CONTENT_BYTES => {
-                let mut bytes = None;
-                git.for_each_blob(shas, |_, b| bytes = Some(b.to_vec()))?;
-                let bytes = bytes.ok_or_else(no_size)?;
-                version = guarded(|| rules.detect_format(&bytes))?;
-            }
-            Some(_) => {}
-            None => return Err(no_size()),
+    // Look every judged tip's file up in one batch per distinct path, then read each distinct
+    // blob at or under the cap once.
+    let mut found: Vec<Option<(Sha, u64)>> = vec![None; deciding.len()];
+    let mut paths: Vec<&'static str> = Vec::new();
+    for &(_, _, file) in &deciding {
+        if !paths.contains(&file) {
+            paths.push(file);
         }
     }
-    let formats = guarded(|| rules.formats())?;
-    if version.is_some_and(|v| formats.contains(&v.as_str())) {
-        return Ok(None);
+    for path in paths {
+        let at: Vec<usize> = (0..deciding.len())
+            .filter(|&i| deciding[i].2 == path)
+            .collect();
+        let revs: Vec<Sha> = at.iter().map(|&i| deciding[i].1.clone()).collect();
+        for (i, answer) in at.into_iter().zip(git.blobs_at(&revs, path)?) {
+            found[i] = answer;
+        }
     }
-    let finding = Finding::new(Code::FormatUnsupported, "format_unsupported", file);
-    Ok(Some(Rejection::new(
-        update.name(),
-        file.as_bytes(),
-        finding,
-    )))
+    let mut wanted: Vec<Sha> = Vec::new();
+    let mut distinct: HashSet<&Sha> = HashSet::new();
+    for (sha, size) in found.iter().flatten() {
+        if *size <= generic::MAX_CONTENT_BYTES && distinct.insert(sha) {
+            wanted.push(sha.clone());
+        }
+    }
+    let mut bodies: HashMap<Sha, Vec<u8>> = HashMap::with_capacity(wanted.len());
+    git.for_each_blob(&wanted, |sha, b| {
+        bodies.insert(sha.clone(), b.to_vec());
+    })?;
+    // A missing file, a directory in its place and a file over the cap all read as no format.
+    let mut refused = Vec::new();
+    for ((ri, _, file), answer) in deciding.into_iter().zip(found) {
+        let mut version = None;
+        if let Some((sha, size)) = answer
+            && size <= generic::MAX_CONTENT_BYTES
+        {
+            let bytes = bodies.get(&sha).ok_or_else(no_size)?;
+            version = guarded(|| rules.detect_format(bytes))?;
+        }
+        let formats = guarded(|| rules.formats())?;
+        if version.is_some_and(|v| formats.contains(&v.as_str())) {
+            continue;
+        }
+        let finding = Finding::new(Code::FormatUnsupported, "format_unsupported", file);
+        refused.push((
+            ri,
+            Rejection::new(updates[ri].name(), file.as_bytes(), finding),
+        ));
+    }
+    Ok(refused)
 }
 
 /// The peel of every non-delete update's new value, asked of git once per push. A name's own

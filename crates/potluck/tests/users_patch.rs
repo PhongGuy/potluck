@@ -3,7 +3,7 @@
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::common::{TestApp, call, client, create_user, login, mint_token, test_app};
+use crate::common::{TestApp, admin, call, client, create_user, login, mint_token, test_app};
 use crate::users::get_users;
 
 async fn patch_user(app: &TestApp, token: &str, username: &str, body: Value) -> (u16, Value) {
@@ -336,5 +336,66 @@ async fn changing_ones_own_password_keeps_this_sign_in_and_personal_tokens() {
         status_with(&app, &pat).await,
         200,
         "personal tokens keep working"
+    );
+}
+
+#[tokio::test]
+async fn an_admin_reset_ends_the_users_sign_ins_and_none_of_the_admins() {
+    let app = test_app().await;
+    let root = create_user(&app.db, "root", "pw-123456", true).await;
+    let root_session = login(&app, "root", "pw-123456").await;
+    let root_pat = mint_token(&app.db, &root, "root-ci", None).await;
+    let bob = create_user(&app.db, "bob", "pw-123456", false).await;
+    let bob_session = login(&app, "bob", "pw-123456").await;
+    let bob_pat = mint_token(&app.db, &bob, "ci", None).await;
+    let (status, body) = patch_user(
+        &app,
+        &root_session,
+        "bob",
+        json!({"password": "new-pw-12345"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(status_with(&app, &bob_session).await, 401);
+    assert_eq!(status_with(&app, &bob_pat).await, 200);
+    assert_eq!(
+        status_with(&app, &root_session).await,
+        200,
+        "the admin's own sign-in stays"
+    );
+    assert_eq!(status_with(&app, &root_pat).await, 200);
+}
+
+#[tokio::test]
+async fn a_cli_reset_ends_every_sign_in_and_keeps_personal_tokens() {
+    let app = test_app().await;
+    let bob = create_user(&app.db, "bob", "pw-123456", false).await;
+    let first = login(&app, "bob", "pw-123456").await;
+    let second = login(&app, "bob", "pw-123456").await;
+    let pat = mint_token(&app.db, &bob, "ci", None).await;
+    let (result, _) = admin(
+        app._dir.path(),
+        &["user", "reset-password", "bob", "--password-stdin"],
+        "new-pw-12345\n",
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(status_with(&app, &first).await, 401);
+    assert_eq!(status_with(&app, &second).await, 401);
+    assert_eq!(status_with(&app, &pat).await, 200);
+    let row = app
+        .db
+        .audit(
+            potluck::db::audit::AuditFilter::new()
+                .action("user.update")
+                .limit(1),
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(row.actor_kind(), "system");
+    assert_eq!(
+        serde_json::from_str::<Value>(row.detail().unwrap()).unwrap()["sessions_ended"],
+        2
     );
 }

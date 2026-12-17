@@ -59,6 +59,7 @@ mod kinds_rule_set;
 mod log_escaping;
 mod logs;
 mod measurements;
+mod merge_scan;
 mod metrics;
 mod name_checks;
 mod notices;

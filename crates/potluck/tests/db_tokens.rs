@@ -4,7 +4,7 @@ use potluck::db::Db;
 use potluck::db::accounts::{NewToken, NewUser, TokenOrigin};
 use potluck::db::audit::AuditCtx;
 
-use crate::common::migrated_db;
+use crate::common::{create_user, migrated_db};
 
 fn digest(n: u8) -> [u8; 32] {
     [n; 32]
@@ -325,4 +325,40 @@ fn the_digest_scan_reads_other_digest_field_names() {
 fn the_digest_scan_skips_lookalike_fields_and_structs_without_partial_eq() {
     let text = "#[derive(PartialEq)]\nstruct Counts {\n    hashes_seen: u32,\n    digestible: bool,\n}\n\n#[derive(Clone)]\nstruct Plain {\n    digest: [u8; 32],\n}\n\n#[derive(PartialEq)]\nstruct Tuple([u8; 32]);\n";
     assert_eq!(scan_source(text), (vec!["Plain".to_owned()], Vec::new()));
+}
+
+#[tokio::test]
+async fn each_token_records_the_door_that_minted_it() {
+    let (dir, db) = migrated_db().await;
+    let bob = create_user(&db, "bob", "pw-123456", false).await;
+    let doors = [
+        ("pat", TokenOrigin::Api),
+        ("laptop", TokenOrigin::Session),
+        ("sso", TokenOrigin::Oidc),
+    ];
+    for (n, (name, origin)) in doors.into_iter().enumerate() {
+        db.create_token(
+            NewToken::new(bob.id(), name, "plk_door", digest(40 + n as u8), None),
+            origin,
+            &AuditCtx::system(),
+        )
+        .await
+        .unwrap();
+    }
+    let c = rusqlite::Connection::open(dir.path().join("server.db")).unwrap();
+    let mut stmt = c
+        .prepare("SELECT name, origin FROM tokens ORDER BY id")
+        .unwrap();
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected = [("pat", "api"), ("laptop", "session"), ("sso", "oidc")]
+        .map(|(n, o)| (n.to_owned(), o.to_owned()));
+    assert_eq!(rows, expected);
+    assert_eq!(
+        [TokenOrigin::Session, TokenOrigin::Oidc, TokenOrigin::Api].map(TokenOrigin::as_str),
+        ["session", "oidc", "api"]
+    );
 }

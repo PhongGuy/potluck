@@ -576,3 +576,53 @@ async fn a_user_over_the_stream_cap_is_told_to_retry_and_frees_a_slot_by_closing
         .await
         .expect("a closed stream frees its slot");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_change_closes_the_ended_sign_ins_stream_only() {
+    let a = arena().await;
+    let (status, body) = call(
+        &a.server.api("/session"),
+        Method::POST,
+        None,
+        Some(json!({"username": "bob", "password": "pw-123456", "token_name": "desk"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let signed_in = body["token"].as_str().unwrap().to_owned();
+    let mut session = SseReader::open(&events_url(&a, "api"), &signed_in)
+        .await
+        .unwrap();
+    let mut pat = SseReader::open(&events_url(&a, "api"), &a.bob)
+        .await
+        .unwrap();
+    for r in [&mut session, &mut pat] {
+        next(r).await.unwrap();
+        next(r).await.unwrap();
+    }
+    let (status, _) = call(
+        &a.server.api("/users/bob"),
+        Method::PATCH,
+        Some(&a.root),
+        Some(json!({"password": "pw-654321"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        next(&mut session).await,
+        None,
+        "the ended sign-in's stream is closed"
+    );
+    let work = work_tree(&a.home, "work");
+    let tip = push(&a, &work, "main:refs/heads/topic");
+    assert_eq!(
+        ref_event(&next(&mut pat).await.unwrap()),
+        ("refs/heads/topic".to_owned(), tip),
+        "the personal token still listens"
+    );
+    assert_eq!(
+        SseReader::open(&events_url(&a, "api"), &signed_in)
+            .await
+            .err(),
+        Some(401)
+    );
+}

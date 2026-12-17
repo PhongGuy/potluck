@@ -1,6 +1,7 @@
-# Builds the container image natively on amd64 and arm64 from a v* tag, merges the two into
-# one manifest list on GHCR, attests its digest, signs a release manifest naming its digest
-# and drafts a release a human publishes.
+# From a v* tag, six jobs in order: build smoke-tests the image natively on amd64 and arm64,
+# merge pushes the manifest list by digest, manifest writes the release manifest, sign signs and
+# attests it, tag names it only after that, and draft drafts a release a human publishes.
+# Resume a failed run with Re-run failed jobs, never Re-run all jobs, which would build and push a second image and ask for approval again.
 name: Release
 
 on:
@@ -9,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Build and smoke-test only; push, sign, attest and draft nothing
+        description: Build, push to a registry on the runner and smoke-test only; publish, sign, attest and draft nothing
         type: boolean
         default: true
 
@@ -44,43 +45,46 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # One builder config on publishing and dry runs alike; the dry run's registry speaks plain HTTP.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           cache-binary: false
+          version: v0.39.1
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."localhost:5000"]
+              http = true
       # A publishing run refuses a malformed tag, or one that differs from the workspace version,
-      # here, before it logs in or pushes anything.
+      # here, before it logs in or pushes anything. A dry run pushes to a registry on the runner.
       - id: meta
         env:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [[ $PUBLISH == true ]]; then scripts/release.sh version "$REF_NAME" > /dev/null; fi
           if [[ $PUBLISH == true ]]; then scripts/release.sh check-version "$REF_NAME"; fi
+          if [[ $PUBLISH == true ]]; then reg=$IMAGE; else reg=localhost:5000/potluck; fi
+          echo "registry=$reg" >> "$GITHUB_OUTPUT"
           echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           echo "version=$REF_NAME" >> "$GITHUB_OUTPUT"
-      # Loaded into the local daemon for the smoke test; attestations need the registry exporter.
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Containerfile
-          load: true
-          provenance: false
-          sbom: false
-          tags: localhost/potluck:smoke
-          build-args: |
-            VERSION=${{ steps.meta.outputs.version }}
-            REVISION=${{ github.sha }}
-            CREATED=${{ steps.meta.outputs.created }}
-      - name: Smoke test
-        run: ENGINE=docker IMAGE=localhost/potluck:smoke scripts/container-smoke.sh smoke
+      - name: Start a registry on the runner
+        if: env.PUBLISH != 'true'
+        run: |
+          docker run -d --rm --name potluck-registry -p 127.0.0.1:5000:5000 \
+            docker.io/library/registry:3.1.4@sha256:41d26afe8fcc6a4207477775043700b6a3af939268b9d5b44b8af9bd6aeef2c0
+          for _ in $(seq 30); do
+            if curl -fsS http://localhost:5000/v2/ > /dev/null 2>&1; then exit 0; fi
+            sleep 1
+          done
+          echo "::error::the registry on the runner never answered"
+          exit 1
       - if: env.PUBLISH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # The same layers as the smoke build, exported with SBOM and provenance, pushed by digest only.
-      - if: env.PUBLISH == 'true'
-        id: push
+      # Built once, with SBOM and provenance, and pushed by digest only; the smoke test pulls it back.
+      - id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -88,22 +92,28 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           provenance: mode=max
           sbom: true
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ steps.meta.outputs.registry }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
             REVISION=${{ github.sha }}
             CREATED=${{ steps.meta.outputs.created }}
-      # Checks the pushed image before any tag can point at it: health check, user and platform.
-      - if: env.PUBLISH == 'true'
+      # Checks the pushed bytes before any tag can point at them: health check, user, platform, smoke.
+      - name: Smoke test the pushed image
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
+          REG: ${{ steps.meta.outputs.registry }}
           ARCH: ${{ matrix.arch }}
         run: |
-          docker pull --platform "linux/$ARCH" "$IMAGE@$DIGEST"
-          docker image inspect "$IMAGE@$DIGEST" | jq -e --arg arch "$ARCH" '.[0]
+          docker pull --platform "linux/$ARCH" "$REG@$DIGEST"
+          docker image inspect "$REG@$DIGEST" | jq -e --arg arch "$ARCH" '.[0]
             | (.Config.Healthcheck.Test | index("health-check")) != null
               and .Config.User == "65532:65532"
               and .Os == "linux" and .Architecture == $arch'
+          ENGINE=docker IMAGE="$REG@$DIGEST" scripts/container-smoke.sh smoke
+      - if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
           mkdir -p "$RUNNER_TEMP/digests"
           touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
       - if: env.PUBLISH == 'true'
@@ -121,10 +131,13 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      packages: write # push the manifest list and its tags
+      packages: write # push the manifest list by digest
     outputs:
       digest: ${{ steps.index.outputs.digest }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digest-*
@@ -133,39 +146,32 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           cache-binary: false
+          version: v0.39.1
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."localhost:5000"]
+              http = true
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create the manifest list
-        env:
-          REF_NAME: ${{ github.ref_name }}
-        working-directory: ${{ runner.temp }}/digests
-        run: |
-          sources=()
-          for d in *; do
-            [[ $d =~ ^[0-9a-f]{64}$ ]] || { echo "::error::not a digest: $d"; exit 1; }
-            sources+=("$IMAGE@sha256:$d")
-          done
-          [ "${#sources[@]}" -eq 2 ] || { echo "::error::expected 2 digests, got ${#sources[@]}"; exit 1; }
-          tags=(-t "$IMAGE:$REF_NAME")
-          # latest never moves on a pre-release such as v1.0.0-rc.1.
-          if [[ $REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then tags+=(-t "$IMAGE:latest"); fi
-          docker buildx imagetools create "${tags[@]}" \
-            --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --annotation "index:org.opencontainers.image.version=$REF_NAME" \
-            --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
-            --annotation "index:org.opencontainers.image.licenses=MIT OR Apache-2.0" \
-            "${sources[@]}"
+      # Pushes the two smoke-tested images as one index under its digest alone; no tag
+      # names it until sign succeeds. A malformed digest stops here, before manifest.
       - id: index
         env:
           REF_NAME: ${{ github.ref_name }}
-        # Fails closed: a failed inspect or a malformed digest stops here, not in manifest, sign or draft.
         run: |
           set -euo pipefail
-          digest=$(docker buildx imagetools inspect "$IMAGE:$REF_NAME" --format '{{json .Manifest}}' |
-            jq -re '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          sources=()
+          for f in "$RUNNER_TEMP"/digests/*; do
+            d=${f##*/}
+            [[ $d =~ ^[0-9a-f]{64}$ ]] || { echo "::error::not a digest: $d"; exit 1; }
+            sources+=("sha256:$d")
+          done
+          [ "${#sources[@]}" -eq 2 ] || { echo "::error::expected 2 digests, got ${#sources[@]}"; exit 1; }
+          digest=$(scripts/release.sh push-index "$IMAGE" "$REF_NAME" "${sources[@]}")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest: '$digest'"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
   # Writes the unsigned release manifest; it holds no secret and needs only the repository.
@@ -270,8 +276,40 @@ jobs:
             ${{ runner.temp }}/release/potluck-release.json
             ${{ runner.temp }}/release/potluck-release.json.sig
 
-  draft:
+  # Names the signed index by its version only once the release is approved and signed;
+  # a run that stops before this job leaves no tag. Re-running it is safe.
+  tag:
     needs: [merge, sign]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write # add the version tag and move latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
+          version: v0.39.1
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."localhost:5000"]
+              http = true
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          REF_NAME: ${{ github.ref_name }}
+          DIGEST: ${{ needs.merge.outputs.digest }}
+        run: scripts/release.sh tag-index "$IMAGE" "$REF_NAME" "$DIGEST"
+
+  draft:
+    needs: [merge, sign, tag]
     if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10

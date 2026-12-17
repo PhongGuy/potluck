@@ -2,11 +2,13 @@
 
 use potluck::api::error::{ApiError, ErrorCode};
 use potluck::api::{Actor, AuthUser};
-use potluck::db::DbError;
-use potluck::db::accounts::{NewUser, UserPatch, UserRecord};
+use potluck::auth::token::MintedToken;
+use potluck::db::accounts::{NewToken, NewUser, TokenOrigin, UserPatch, UserRecord};
 use potluck::db::audit::AuditCtx;
+use potluck::db::audit::AuditFilter;
+use potluck::db::{Db, DbError};
 
-use crate::common::migrated_db;
+use crate::common::{create_user, migrated_db};
 
 #[tokio::test]
 async fn create_user_stores_every_column_and_lists_sorted() {
@@ -246,4 +248,143 @@ fn types_that_carry_a_password_hash_do_not_implement_partial_eq() {
     <UserPatch as Probe<_>>::not_partial_eq();
     <AuthUser as Probe<_>>::not_partial_eq();
     <Actor as Probe<_>>::not_partial_eq();
+}
+
+async fn signed(db: &Db, user: &UserRecord, name: &str, origin: TokenOrigin) -> i64 {
+    let minted = MintedToken::mint().unwrap();
+    db.create_token(
+        NewToken::new(user.id(), name, minted.prefix(), *minted.digest(), None),
+        origin,
+        &AuditCtx::system(),
+    )
+    .await
+    .unwrap()
+    .id()
+}
+
+async fn token_names(db: &Db, user: &UserRecord) -> Vec<String> {
+    db.tokens_for_user(user.id())
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| t.name().to_owned())
+        .collect()
+}
+
+async fn last_update_detail(db: &Db) -> serde_json::Value {
+    let rows = db
+        .audit(AuditFilter::new().action("user.update").limit(1))
+        .await
+        .unwrap();
+    serde_json::from_str(rows[0].detail().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_password_change_ends_the_other_sign_ins_and_keeps_personal_tokens() {
+    let (dir, db) = migrated_db().await;
+    let bob = create_user(&db, "bob", "pw-123456", false).await;
+    let ann = create_user(&db, "ann", "pw-123456", false).await;
+    let keep = signed(&db, &bob, "keep", TokenOrigin::Session).await;
+    let other = signed(&db, &bob, "other", TokenOrigin::Session).await;
+    let sso = signed(&db, &bob, "sso", TokenOrigin::Oidc).await;
+    signed(&db, &bob, "pat", TokenOrigin::Api).await;
+    let legacy = signed(&db, &bob, "legacy", TokenOrigin::Session).await;
+    rusqlite::Connection::open(dir.path().join("server.db"))
+        .unwrap()
+        .execute(
+            "UPDATE tokens SET origin = 'unknown' WHERE id = ?1",
+            [legacy],
+        )
+        .unwrap();
+    signed(&db, &ann, "ann-laptop", TokenOrigin::Session).await;
+
+    let patched = db
+        .patch_user(
+            "bob",
+            UserPatch::default().password_hash("h2").keep_token(keep),
+            &AuditCtx::system(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(patched.user().password_hash(), Some("h2"));
+    assert_eq!(patched.ended_tokens(), [other, sso, legacy]);
+    assert_eq!(token_names(&db, &bob).await, ["keep", "pat"]);
+    assert_eq!(
+        token_names(&db, &ann).await,
+        ["ann-laptop"],
+        "other users untouched"
+    );
+    assert_eq!(
+        last_update_detail(&db).await,
+        serde_json::json!({"fields": ["password"], "sessions_ended": 3})
+    );
+}
+
+#[tokio::test]
+async fn only_a_password_write_ends_sign_ins_and_without_a_kept_token_all_go() {
+    let (_dir, db) = migrated_db().await;
+    let bob = create_user(&db, "bob", "pw-123456", false).await;
+    let first = signed(&db, &bob, "s1", TokenOrigin::Session).await;
+    signed(&db, &bob, "pat", TokenOrigin::Api).await;
+
+    let renamed = db
+        .patch_user(
+            "bob",
+            UserPatch::default().display_name("Robert"),
+            &AuditCtx::system(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(renamed.ended_tokens().is_empty());
+    assert_eq!(token_names(&db, &bob).await, ["s1", "pat"]);
+    assert_eq!(
+        last_update_detail(&db).await,
+        serde_json::json!({"fields": ["display_name"]}),
+        "no count without a password change"
+    );
+
+    let reset = db
+        .patch_user(
+            "bob",
+            UserPatch::default().password_hash("h2"),
+            &AuditCtx::system(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reset.ended_tokens(), [first]);
+    assert_eq!(token_names(&db, &bob).await, ["pat"]);
+
+    let again = db
+        .patch_user(
+            "bob",
+            UserPatch::default().password_hash("h3"),
+            &AuditCtx::system(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(again.ended_tokens().is_empty());
+    assert_eq!(
+        last_update_detail(&db).await,
+        serde_json::json!({"fields": ["password"], "sessions_ended": 0}),
+        "zero is recorded"
+    );
+
+    signed(&db, &bob, "s2", TokenOrigin::Oidc).await;
+    db.update_user(
+        "bob",
+        UserPatch::default().password_hash("h4"),
+        &AuditCtx::system(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        token_names(&db, &bob).await,
+        ["pat"],
+        "update_user takes the same path"
+    );
 }

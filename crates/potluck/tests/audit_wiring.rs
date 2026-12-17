@@ -7,7 +7,7 @@ use potluck::db::audit::{AuditCtx, AuditFilter, AuditRecord};
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::common::{TestApp, api_admin, api_team, api_user, api_workspace, call, test_app};
+use crate::common::{TestApp, api_admin, api_team, api_user, api_workspace, call, login, test_app};
 
 /// The rows of `action`, oldest first.
 async fn rows(db: &Db, action: &str) -> Vec<AuditRecord> {
@@ -72,7 +72,7 @@ async fn creating_and_patching_a_user_writes_one_row_each() {
     assert_eq!(updated[0].target_name(), Some("bob"));
     assert_eq!(
         detail(&updated[0]),
-        json!({"fields": ["display_name", "disabled", "password"], "disabled": true})
+        json!({"fields": ["display_name", "disabled", "password"], "disabled": true, "sessions_ended": 0})
     );
 
     let (status, _) = call(
@@ -990,4 +990,33 @@ async fn no_audit_column_carries_a_secret() {
             "a secret reached the audit log: {needle}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_failed_insert_keeps_the_old_password_and_every_sign_in() {
+    let app = test_app().await;
+    let root = api_admin(&app.db).await;
+    let (bob, _pat) = api_user(&app.db, "bob").await;
+    login(&app, "bob", "pw-123456").await;
+    let before = app.db.user_by_username("bob").await.unwrap().unwrap();
+    boom(app._dir.path());
+    let (status, _) = call(
+        &app.url("/users/bob"),
+        Method::PATCH,
+        Some(&root),
+        Some(json!({"password": "pw-654321"})),
+    )
+    .await;
+    assert_eq!(status, 500);
+    let after = app.db.user_by_username("bob").await.unwrap().unwrap();
+    assert_eq!(
+        after.password_hash(),
+        before.password_hash(),
+        "the hash rolled back"
+    );
+    assert_eq!(
+        app.db.tokens_for_user(bob.id()).await.unwrap().len(),
+        2,
+        "the deletes rolled back with it"
+    );
 }

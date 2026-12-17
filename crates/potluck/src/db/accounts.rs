@@ -175,6 +175,7 @@ pub struct UserPatch {
     server_admin: Option<bool>,
     disabled: Option<bool>,
     password_hash: Option<String>,
+    keep_token: Option<i64>,
 }
 
 impl UserPatch {
@@ -205,6 +206,12 @@ impl UserPatch {
     /// Replaces the argon2id PHC string.
     pub fn password_hash(mut self, phc: &str) -> Self {
         self.password_hash = Some(phc.to_owned());
+        self
+    }
+
+    /// Spares this token when the patch changes the password: the one the request came with.
+    pub fn keep_token(mut self, id: i64) -> Self {
+        self.keep_token = Some(id);
         self
     }
 
@@ -241,7 +248,33 @@ impl std::fmt::Debug for UserPatch {
                 "password_hash",
                 &self.password_hash.as_ref().map(|_| Redacted),
             )
+            .field("keep_token", &self.keep_token)
             .finish()
+    }
+}
+
+/// What `patch_user` stored: the user, and the sign-in tokens a password change ended.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct PatchedUser {
+    user: UserRecord,
+    ended_tokens: Vec<i64>,
+}
+
+impl PatchedUser {
+    /// The user as stored after the patch.
+    pub fn user(&self) -> &UserRecord {
+        &self.user
+    }
+
+    /// The user as stored after the patch, by value.
+    pub fn into_user(self) -> UserRecord {
+        self.user
+    }
+
+    /// Ascending token ids; empty unless the password changed.
+    pub fn ended_tokens(&self) -> &[i64] {
+        &self.ended_tokens
     }
 }
 
@@ -301,6 +334,17 @@ pub enum TokenOrigin {
     Oidc,
     /// `POST /tokens` or direct.
     Api,
+}
+
+impl TokenOrigin {
+    /// The value stored in `tokens.origin`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenOrigin::Session => "session",
+            TokenOrigin::Oidc => "oidc",
+            TokenOrigin::Api => "api",
+        }
+    }
 }
 
 /// A `tokens` row without its digest.
@@ -530,16 +574,30 @@ impl Db {
 
     /// Applies the set fields and writes their `user.update` row in one transaction;
     /// `Ok(None)` for an unknown username. No row when nothing is set or the user is unknown.
+    /// A password write also deletes the user's sign-in tokens other than the patch's kept one.
     pub async fn update_user(
         &self,
         username: &str,
         patch: UserPatch,
         ctx: &AuditCtx,
     ) -> Result<Option<UserRecord>, DbError> {
+        self.patch_user(username, patch, ctx)
+            .await
+            .map(|p| p.map(PatchedUser::into_user))
+    }
+
+    /// As `update_user`, also returning the ended token ids.
+    pub async fn patch_user(
+        &self,
+        username: &str,
+        patch: UserPatch,
+        ctx: &AuditCtx,
+    ) -> Result<Option<PatchedUser>, DbError> {
         let username = username.to_owned();
         let ctx = ctx.clone();
         self.call(move |conn| {
             let (server_admin, disabled) = (patch.server_admin, patch.disabled);
+            let (keep_token, new_password) = (patch.keep_token, patch.password_hash.is_some());
             // Column names come from the fixed list in `assignments`, never from the caller;
             // every value is a bound parameter, with the username last.
             let set = patch.assignments();
@@ -570,18 +628,35 @@ impl Db {
                 changed = tx.execute(&sql, params_from_iter(values))? > 0;
             }
             let user = select_user(&tx, &username)?;
+            let mut ended_tokens = Vec::new();
             if changed && let Some(user) = &user {
+                // A new password ends every sign-in but the caller's. The deny-list keeps only
+                // personal access tokens, so an unclassified token ends too.
+                let sessions_ended = if new_password {
+                    let mut stmt = tx.prepare(
+                        "DELETE FROM tokens WHERE user_id = ?1 AND origin <> 'api' \
+                         AND id IS NOT ?2 RETURNING id",
+                    )?;
+                    ended_tokens = stmt
+                        .query_map(params![user.id, keep_token], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<i64>>>()?;
+                    ended_tokens.sort_unstable();
+                    Some(ended_tokens.len())
+                } else {
+                    None
+                };
                 let entry = Entry::new(AuditAction::UserUpdate)
                     .target("user", Some(user.id), Some(&user.username))
                     .detail(&UserUpdated {
                         fields,
                         server_admin,
                         disabled,
+                        sessions_ended,
                     })?;
                 audit::insert(&tx, &ctx, &entry)?;
             }
             tx.commit()?;
-            Ok(user)
+            Ok(user.map(|user| PatchedUser { user, ended_tokens }))
         })
         .await
     }
@@ -598,8 +673,9 @@ impl Db {
         self.call(move |conn| {
             let tx = conn.transaction()?;
             tx.execute(
-                "INSERT INTO tokens (user_id, name, prefix, digest, created_at, expires_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO tokens \
+                 (user_id, name, prefix, digest, created_at, expires_at, origin) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     token.user_id,
                     token.name,
@@ -607,6 +683,7 @@ impl Db {
                     token.digest,
                     clock::now_rfc3339(),
                     token.expires_at,
+                    origin.as_str(),
                 ],
             )?;
             let sql = format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id = ?1");

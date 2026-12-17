@@ -84,8 +84,8 @@ pub(crate) fn ref_updates(moves: &[RefMove]) -> Vec<RefUpdate> {
         .collect()
 }
 
-/// Re-checks an accepted admin or override push on a blocking thread: the safety relaxations
-/// of an admin push without an armed override, in a kind with a rule set, and for both any
+/// Re-checks an accepted admin or override push on a blocking thread: its safety relaxations,
+/// in a kind with a rule set, and any
 /// rewrite of the default branch, any write that leaves it missing, any ref written outside
 /// branches and tags, and any tag moved or deleted. Any other push, or one with no updates, returns at once.
 pub(crate) async fn recheck_admin_push(
@@ -96,14 +96,18 @@ pub(crate) async fn recheck_admin_push(
     updates: Vec<RefUpdate>,
 ) {
     let armed = push.armed_override().is_some();
-    if (role != Role::Admin && !armed) || updates.is_empty() {
+    if !rechecked(role, armed) || updates.is_empty() {
         return;
     }
-    let rules = push
-        .workspace_kind()
-        .and_then(kinds::by_name)
-        .filter(|_| role == Role::Admin && !armed);
+    // An override lets a relaxation through unscanned, so it is looked for here like an admin's.
+    let rules = push.workspace_kind().and_then(kinds::by_name);
     recheck(state.git(), state.db(), push, rules, repo, updates).await;
+}
+
+/// Whether an accepted push is re-checked: only an admin's, or one an armed override let through,
+/// can hold what the hook refuses anyone else.
+fn rechecked(role: Role, armed: bool) -> bool {
+    role == Role::Admin || armed
 }
 
 /// The re-check itself over `repo` on a blocking thread: `log_accepted_relaxations` against the
@@ -137,6 +141,7 @@ pub(crate) async fn recheck(
                 crate::secret_check::log_accepted_relaxations(
                     workspace_id,
                     &owned,
+                    override_id,
                     rules,
                     default_branch.as_deref(),
                     &updates,

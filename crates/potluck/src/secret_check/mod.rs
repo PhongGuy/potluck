@@ -86,13 +86,14 @@ fn write_report_file(text: &str) {
     }
 }
 
-/// Logs, for a push the server accepted from an admin, one info line "safety relaxation
-/// accepted" per relaxation `accepted_relaxations` finds against `default_branch`, with
-/// `workspace_id`, `pusher`, the ref (lossy UTF-8) and the rule. A failed re-check logs one warn
-/// line instead and never panics.
+/// Logs, for a push the server accepted from an admin or through an override, one info line
+/// "safety relaxation accepted" per relaxation `accepted_relaxations` finds against
+/// `default_branch`, with `workspace_id`, `pusher`, `override_id`, the ref (lossy UTF-8) and the
+/// rule. A failed re-check logs one warn line instead and never panics.
 pub fn log_accepted_relaxations(
     workspace_id: i64,
     pusher: &str,
+    override_id: Option<i64>,
     rules: &dyn RuleSet,
     default_branch: Option<&str>,
     updates: &[RefUpdate],
@@ -105,6 +106,7 @@ pub fn log_accepted_relaxations(
                 tracing::info!(
                     workspace_id,
                     pusher,
+                    override_id,
                     "ref" = %inert(&ref_name),
                     rule = r.finding().rule(),
                     "safety relaxation accepted"

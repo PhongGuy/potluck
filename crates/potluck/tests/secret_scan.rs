@@ -1196,6 +1196,40 @@ fn accepted_relaxations_reports_only_the_relaxing_updates() {
     assert_eq!(rows(&got), RELAXED);
 }
 
+// A relaxation an override let through is logged like an admin's, and names the override.
+#[test]
+fn a_relaxation_accepted_through_an_override_names_the_override() {
+    let s = Scratch::new();
+    s.write("a.t", b"strict\n");
+    let old = s.commit("strict");
+    s.publish("main");
+    s.write("a.t", b"relaxed\n");
+    let new = s.commit("relax");
+    s.publish("main");
+    let line_for = |override_id| {
+        let text = crate::logs::captured_logs(|| {
+            potluck::secret_check::log_accepted_relaxations(
+                7,
+                "bob",
+                override_id,
+                &rules(Act::Relax),
+                None,
+                &[moved(&old, &new, "refs/heads/main")],
+                &git_for(&s),
+            );
+        });
+        text.lines()
+            .find(|l| l.contains("safety relaxation accepted"))
+            .unwrap_or_else(|| panic!("{text}"))
+            .to_owned()
+    };
+    let armed = line_for(Some(41));
+    assert!(armed.contains("override_id=41"), "{armed}");
+    assert!(armed.contains("bob"), "{armed}");
+    let plain = line_for(None);
+    assert!(!plain.contains("override_id"), "{plain}");
+}
+
 #[test]
 fn an_accepted_relaxation_is_logged_with_workspace_ref_user_and_rule() {
     let s = Scratch::new();
@@ -1209,6 +1243,7 @@ fn an_accepted_relaxation_is_logged_with_workspace_ref_user_and_rule() {
         potluck::secret_check::log_accepted_relaxations(
             7,
             "alice",
+            None,
             &rules(Act::Relax),
             None,
             &[moved(&old, &new, "refs/heads/main")],
@@ -1233,6 +1268,7 @@ fn an_accepted_relaxation_is_logged_with_workspace_ref_user_and_rule() {
         potluck::secret_check::log_accepted_relaxations(
             7,
             "alice",
+            None,
             &rules(Act::Relax),
             None,
             &[moved(&old, &new, "refs/heads/main")],
@@ -1420,6 +1456,7 @@ fn every_relaxing_rule_under_every_ref_is_logged_once() {
         potluck::secret_check::log_accepted_relaxations(
             7,
             "alice",
+            None,
             &rules(Act::TwoRelaxations),
             None,
             &updates,

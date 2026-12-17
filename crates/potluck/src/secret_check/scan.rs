@@ -365,7 +365,7 @@ pub fn scan_with(
     }
     // Only the server names a kind, so a rule set injected without one is never format-checked.
     if env.kind().is_some() {
-        for (ri, r) in format_pass(kind, updates, &diffs, &peels, git)? {
+        for (ri, r) in format_pass(kind, updates, &diffs, &peels, git, env.is_import())? {
             hits.push((
                 HitKey {
                     ref_index: ri,
@@ -743,19 +743,25 @@ fn judge_tip_batch(
 /// file holds a version the rule set lists passes, any other gets a `format_unsupported`
 /// rejection at the format file. Only a created ref (or one whose old value is not a commit) and
 /// an update whose tip diff lists the format file are judged; a delete, a tree or blob target and
-/// a push without a rule set are not. `diffs` holds each update's `ref_tip_diff`.
+/// a push without a rule set are not. `diffs` holds each update's `ref_tip_diff`. Outside an
+/// import, the peeled commits of created tags are put to one `new_commit_set` question, whose
+/// git failure is `ScanError::Git`.
 fn format_pass(
     kind: GuardedRules<'_>,
     updates: &[RefUpdate],
     diffs: &[Option<Vec<TipEntry>>],
     peels: &Peels,
     git: &Git,
+    import: bool,
 ) -> Result<Vec<(usize, Rejection)>, ScanError> {
     let Some(rules) = kind.0 else {
         return Ok(Vec::new());
     };
     // Decide which refs are judged, asking the rule set for the file once per such ref.
     let mut deciding: Vec<(usize, Sha, &'static str)> = Vec::new();
+    // Created tags' commits, in update order without repeats, for one reachability question.
+    let mut tag_commits: Vec<Sha> = Vec::new();
+    let mut tag_commit_set: HashSet<Sha> = HashSet::new();
     for (ri, update) in updates.iter().enumerate() {
         if update.is_delete() {
             continue;
@@ -763,6 +769,12 @@ fn format_pass(
         let (new, new_type) = peels.get(update.new())?;
         if new_type != ObjectType::Commit {
             continue;
+        }
+        if update.name().starts_with(b"refs/tags/")
+            && update.old().is_zero()
+            && tag_commit_set.insert(new.clone())
+        {
+            tag_commits.push(new.clone());
         }
         let file = guarded(|| rules.format_file())?;
         // An update that leaves the file alone keeps the format it was accepted with before.
@@ -774,6 +786,12 @@ fn format_pass(
         }
         deciding.push((ri, new, file));
     }
+    // An import lands where no ref exists yet, so it never asks.
+    let _unreached = if import {
+        HashSet::new()
+    } else {
+        git.new_commit_set(&tag_commits)?
+    };
     // Look every judged tip's file up in one batch per distinct path, then read each distinct
     // blob at or under the cap once.
     let mut found: Vec<Option<(Sha, u64)>> = vec![None; deciding.len()];

@@ -6,10 +6,11 @@ use std::process::{Command, Stdio};
 
 use potluck::role::Role;
 use potluck::secret_check::git::{Git, RefUpdate};
-use potluck::secret_check::scan::{HookEnv, scan};
+use potluck::secret_check::scan::{HookEnv, scan, scan_with};
 
 use crate::common::APINATA_FORMAT;
 use crate::common::scratch::Scratch;
+use crate::test_rules::{Act, rules};
 
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
@@ -180,4 +181,49 @@ fn an_import_of_three_hundred_tags_on_one_commit_starts_at_most_eight_git_childr
     );
     let n = spawns(&log).len();
     assert!(n <= 8, "{n} spawns: {:?}", spawns(&log));
+}
+
+fn reach_calls(log: &Path) -> usize {
+    spawns(log)
+        .iter()
+        .filter(|l| l.as_str() == "rev-list --stdin --not --all")
+        .count()
+}
+
+#[test]
+fn only_a_created_tag_on_a_commit_asks_which_commits_are_reachable() {
+    let s = Scratch::new();
+    s.write("README", b"r\n");
+    let old = s.commit("old");
+    s.publish("main");
+    s.write("n.txt", b"n\n");
+    let new = s.stage_commit("new");
+    let tree = s.work_git(&["rev-parse", "HEAD^{tree}"]);
+    let tree_tag = s.tag("treetag", &tree);
+    s.stage("refs/tags/treetag");
+    let env = HookEnv::new(Some("test"), false, None)
+        .with_role(Role::Write)
+        .with_default_branch("main");
+    let rules = rules(Act::Plain);
+    let moved = RefUpdate::parse_line(format!("{old} {new} refs/heads/main").as_bytes()).unwrap();
+    let feat = RefUpdate::parse_line(format!("{ZERO} {new} refs/heads/feat").as_bytes()).unwrap();
+    let on_tree =
+        RefUpdate::parse_line(format!("{ZERO} {tree_tag} refs/tags/treetag").as_bytes()).unwrap();
+
+    // Branches and a tag on a tree: only the one history walk of the new commit.
+    let log = s.dir.path().join("no-tag.log");
+    scan_with(
+        &env,
+        Some(&rules),
+        &[moved, feat, on_tree],
+        &counting_git(&s, &log),
+    )
+    .unwrap();
+    assert_eq!(reach_calls(&log), 1, "{:?}", spawns(&log));
+
+    // A created tag on a commit: its history walk plus one reachability question.
+    let light = RefUpdate::parse_line(format!("{ZERO} {old} refs/tags/light").as_bytes()).unwrap();
+    let log = s.dir.path().join("tag.log");
+    scan_with(&env, Some(&rules), &[light], &counting_git(&s, &log)).unwrap();
+    assert_eq!(reach_calls(&log), 2, "{:?}", spawns(&log));
 }

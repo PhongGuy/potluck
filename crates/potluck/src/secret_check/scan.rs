@@ -699,11 +699,31 @@ fn tip_pass(
     let Some(diff) = diff else {
         return Ok(Vec::new());
     };
-    let mut entries = Vec::new();
-    for (ei, entry) in diff.iter().enumerate() {
-        let lossy = entry.path_lossy();
-        if (entry.old().is_some() || entry.new().is_some()) && kind.reads(&lossy)? {
-            entries.push((ei, entry, lossy));
+    let found = tip_pass_each(kind, &[(0, update, diff)], role, git)?;
+    Ok(found.into_iter().map(|(_, at, r)| (at, r)).collect())
+}
+
+/// One tip-pass entry to judge: its update index and update, its entry index and entry in that
+/// update's diff, and the entry's lossy path.
+type TipItem<'a> = (usize, &'a RefUpdate, usize, &'a TipEntry, String);
+
+/// The tip pass over several refs at once: `refs` holds (update index, update, diff) in update
+/// order. One `blob_sizes` over every read side of every ref, then batches up to
+/// TIP_BLOB_BUDGET across refs, one `for_each_blob` each. Hits come in refs order, then entry
+/// order, then `check` order.
+fn tip_pass_each(
+    kind: GuardedRules<'_>,
+    refs: &[(usize, &RefUpdate, &[TipEntry])],
+    role: Role,
+    git: &Git,
+) -> Result<Vec<(usize, TipHit, Rejection)>, ScanError> {
+    let mut entries: Vec<TipItem<'_>> = Vec::new();
+    for &(ri, update, diff) in refs {
+        for (ei, entry) in diff.iter().enumerate() {
+            let lossy = entry.path_lossy();
+            if (entry.old().is_some() || entry.new().is_some()) && kind.reads(&lossy)? {
+                entries.push((ri, update, ei, entry, lossy));
+            }
         }
     }
     if entries.is_empty() {
@@ -711,7 +731,7 @@ fn tip_pass(
     }
     let names: HashSet<Sha> = entries
         .iter()
-        .flat_map(|(_, e, _)| e.old().into_iter().chain(e.new()))
+        .flat_map(|(_, _, _, e, _)| e.old().into_iter().chain(e.new()))
         .cloned()
         .collect();
     let names: Vec<Sha> = names.into_iter().collect();
@@ -725,11 +745,11 @@ fn tip_pass(
     // at or under the cap are held together, up to TIP_BLOB_BUDGET bytes. A batch closes
     // before the entry that would take it past the budget; every entry fits an empty one.
     let mut found = Vec::new();
-    let mut batch: Vec<&(usize, &TipEntry, String)> = Vec::new();
+    let mut batch: Vec<&TipItem<'_>> = Vec::new();
     let mut blobs: HashSet<Sha> = HashSet::new();
     let mut held = 0;
     for item in &entries {
-        let (_, entry, _) = item;
+        let (_, _, _, entry, _) = item;
         let mut own: Vec<&Sha> = entry.old().into_iter().chain(entry.new()).collect();
         own.retain(|sha| size(sha) <= generic::MAX_CONTENT_BYTES);
         own.dedup();
@@ -739,7 +759,7 @@ fn tip_pass(
             .map(|sha| size(sha))
             .sum();
         if !batch.is_empty() && held + cost > TIP_BLOB_BUDGET {
-            judge_tip_batch(kind, update, role, git, &batch, &blobs, &mut found)?;
+            judge_tip_batch(kind, role, git, &batch, &blobs, &mut found)?;
             batch.clear();
             blobs.clear();
             held = 0;
@@ -751,20 +771,20 @@ fn tip_pass(
         }
         batch.push(item);
     }
-    judge_tip_batch(kind, update, role, git, &batch, &blobs, &mut found)?;
+    judge_tip_batch(kind, role, git, &batch, &blobs, &mut found)?;
     Ok(found)
 }
 
 /// Reads one tip-pass batch's `blobs` in a single stream and runs `check` on each of its
-/// entries in order, pushing findings onto `found`; the bytes are dropped on return.
+/// entries in order, pushing findings named by each entry's own ref onto `found`; the bytes
+/// are dropped on return.
 fn judge_tip_batch(
     kind: GuardedRules<'_>,
-    update: &RefUpdate,
     role: Role,
     git: &Git,
-    batch: &[&(usize, &TipEntry, String)],
+    batch: &[&TipItem<'_>],
     blobs: &HashSet<Sha>,
-    found: &mut Vec<(TipHit, Rejection)>,
+    found: &mut Vec<(usize, TipHit, Rejection)>,
 ) -> Result<(), ScanError> {
     let names: Vec<Sha> = blobs.iter().cloned().collect();
     let mut read: HashMap<Sha, Vec<u8>> = HashMap::with_capacity(names.len());
@@ -781,14 +801,18 @@ fn judge_tip_batch(
             None => Err(no_size()),
         }
     };
-    for (ei, entry, lossy) in batch {
+    for (ri, update, ei, entry, lossy) in batch {
         let change = Change::tip(lossy, side(entry.old())?, side(entry.new())?, role);
         for (fi, finding) in kind.check(&change)?.into_iter().enumerate() {
             let at = TipHit {
                 entry: *ei,
                 finding: fi,
             };
-            found.push((at, rejection(update.name(), entry.path(), lossy, finding)));
+            found.push((
+                *ri,
+                at,
+                rejection(update.name(), entry.path(), lossy, finding),
+            ));
         }
     }
     Ok(())

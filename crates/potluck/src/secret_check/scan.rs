@@ -199,6 +199,9 @@ pub fn scan(env: &HookEnv, updates: &[RefUpdate], git: &Git) -> Result<Vec<Rejec
 /// `tag_rewrites` over each update add their refusals last, followed per ref by
 /// `default_branch_missing` over the whole push.
 /// A `safety_relaxation` finding is dropped for an admin pusher.
+/// For anyone else, a tip-pass `safety_relaxation` on a ref other than the default branch is
+/// dropped at each path where the tip pass from the default branch's current tip to the new tip,
+/// as `Role::Write`, finds none; a missing default branch keeps them all.
 pub fn scan_with(
     env: &HookEnv,
     rules: Option<&dyn RuleSet>,
@@ -363,6 +366,57 @@ pub fn scan_with(
             ));
         }
         diffs.push(diff);
+    }
+    // A writer's relaxation on another branch is judged again against the default branch's
+    // pre-push tip, and dropped at each path where that judgment finds no relaxation: the
+    // default branch already holds it. The default tip is looked up once, and only when needed.
+    if role != Role::Admin
+        && let Some(default) = env.default_branch()
+    {
+        let default_ref = format!("refs/heads/{default}");
+        let mut default_tip: Option<Option<Sha>> = None;
+        for (ri, update) in updates.iter().enumerate() {
+            let Some(diff) = diffs[ri].as_deref() else {
+                continue;
+            };
+            if update.name() == default_ref.as_bytes() {
+                continue;
+            }
+            let relaxed: HashSet<&[u8]> = hits
+                .iter()
+                .filter(|(k, r)| {
+                    k.ref_index == ri && k.pass == 3 && r.finding.code() == Code::SafetyRelaxation
+                })
+                .map(|(k, _)| diff[k.entry].path())
+                .collect();
+            if relaxed.is_empty() {
+                continue;
+            }
+            let base = match &default_tip {
+                Some(tip) => tip.clone(),
+                None => default_tip.insert(git.branch_tip(default)?).clone(),
+            };
+            let Some(base) = base else {
+                continue;
+            };
+            let (new, _) = peels.get(update.new())?;
+            let against: Vec<TipEntry> = git
+                .tip_diff(&base, &new)?
+                .into_iter()
+                .filter(|e| relaxed.contains(e.path()))
+                .collect();
+            let still: HashSet<Vec<u8>> = tip_pass(kind, update, Some(&against), Role::Write, git)?
+                .into_iter()
+                .filter(|(_, r)| r.finding.code() == Code::SafetyRelaxation)
+                .map(|(_, r)| r.path)
+                .collect();
+            hits.retain(|(k, r)| {
+                k.ref_index != ri
+                    || k.pass != 3
+                    || r.finding.code() != Code::SafetyRelaxation
+                    || still.contains(&r.path)
+            });
+        }
     }
     // Only the server names a kind, so a rule set injected without one is never format-checked.
     if env.kind().is_some() {

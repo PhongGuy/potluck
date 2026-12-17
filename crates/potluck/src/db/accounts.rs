@@ -303,6 +303,17 @@ pub enum TokenOrigin {
     Api,
 }
 
+impl TokenOrigin {
+    /// The value stored in `tokens.origin`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenOrigin::Session => "session",
+            TokenOrigin::Oidc => "oidc",
+            TokenOrigin::Api => "api",
+        }
+    }
+}
+
 /// A `tokens` row without its digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -598,8 +609,9 @@ impl Db {
         self.call(move |conn| {
             let tx = conn.transaction()?;
             tx.execute(
-                "INSERT INTO tokens (user_id, name, prefix, digest, created_at, expires_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO tokens \
+                 (user_id, name, prefix, digest, created_at, expires_at, origin) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     token.user_id,
                     token.name,
@@ -607,6 +619,7 @@ impl Db {
                     token.digest,
                     clock::now_rfc3339(),
                     token.expires_at,
+                    origin.as_str(),
                 ],
             )?;
             let sql = format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id = ?1");

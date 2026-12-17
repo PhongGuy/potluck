@@ -379,26 +379,16 @@ pub fn scan_with(
     if role != Role::Admin
         && rules.is_some()
         && let Some(default) = env.default_branch()
+        && judged(default, updates, &hits)
+        && let Some(base) = peels.base()?
     {
-        let default_ref = format!("refs/heads/{default}");
-        let judged = updates.iter().enumerate().any(|(ri, update)| {
-            update.name() != default_ref.as_bytes()
-                && (created_branch(update)
-                    || hits.iter().any(|(k, r)| {
-                        k.ref_index == ri
-                            && k.pass == 3
-                            && r.finding.code() == Code::SafetyRelaxation
-                    }))
-        });
-        if judged && let Some(base) = peels.base()? {
-            let push = PushView {
-                kind,
-                updates,
-                peels: &peels,
-                git,
-            };
-            against_default(&push, default, &base, &diffs, role, &mut hits)?;
-        }
+        let push = PushView {
+            kind,
+            updates,
+            peels: &peels,
+            git,
+        };
+        against_default(&push, default, &base, &diffs, role, &mut hits)?;
     }
     // Only the server names a kind, so a rule set injected without one is never format-checked.
     if env.kind().is_some() {
@@ -476,35 +466,75 @@ pub fn scan_with(
 
 /// The safety relaxations a push the server has already accepted would carry for a non-admin:
 /// the tip pass alone over `updates`, as `Role::Write`, keeping only `safety_relaxation`
-/// findings, each once per (ref, path, rule), in update order then tip-pass order. Fails like
-/// `scan_with` on a git error or a failing rule set.
+/// findings, each once per (ref, path, rule), in update order then tip-pass order. With a
+/// `default_branch`, those are judged against it as `scan_with` judges a writer's, from the old
+/// value of its update in `updates` (zero: no judgment), else its current tip; `None` judges
+/// nothing. Fails like `scan_with` on a git error or a failing rule set.
 pub fn accepted_relaxations(
     rules: &dyn RuleSet,
+    default_branch: Option<&str>,
     updates: &[RefUpdate],
     git: &Git,
 ) -> Result<Vec<Rejection>, ScanError> {
     if guarded(|| rules.abi())? != RULES_ABI {
         return Err(ScanError::Rules);
     }
-    let mut found = Vec::new();
+    let kind = GuardedRules(Some(rules));
+    let mut hits: Vec<(HitKey, Rejection)> = Vec::new();
+    let mut diffs = Vec::with_capacity(updates.len());
+    for (ri, update) in updates.iter().enumerate() {
+        let diff = ref_tip_diff(kind, update, git)?;
+        for (at, r) in tip_pass(kind, update, diff.as_deref(), Role::Write, git)? {
+            hits.push((
+                HitKey {
+                    ref_index: ri,
+                    pass: 3,
+                    entry: at.entry,
+                    finding: at.finding,
+                },
+                r,
+            ));
+        }
+        diffs.push(diff);
+    }
+    if let Some(default) = default_branch
+        && judged(default, updates, &hits)
+    {
+        // The push has landed, so the default branch's pre-push tip is its update's old value.
+        let default_ref = format!("refs/heads/{default}");
+        let rev = match updates.iter().find(|u| u.name() == default_ref.as_bytes()) {
+            Some(update) if update.old().is_zero() => None,
+            Some(update) => Some(update.old().to_string()),
+            None => Some(default_ref),
+        };
+        if let Some(rev) = rev {
+            let peels = Peels::ask(git, updates, Some(&rev))?;
+            if let Some(base) = peels.base()? {
+                let push = PushView {
+                    kind,
+                    updates,
+                    peels: &peels,
+                    git,
+                };
+                against_default(&push, default, &base, &diffs, Role::Write, &mut hits)?;
+            }
+        }
+    }
+    hits.sort_by_key(|(key, _)| *key);
     // Two tip entries may yield a finding at the same path, so the key guards against a repeat.
     let mut logged: HashSet<(Vec<u8>, Vec<u8>, String)> = HashSet::new();
-    for update in updates {
-        let kind = GuardedRules(Some(rules));
-        let diff = ref_tip_diff(kind, update, git)?;
-        for (_, r) in tip_pass(kind, update, diff.as_deref(), Role::Write, git)? {
-            if r.finding.code() == Code::SafetyRelaxation
+    Ok(hits
+        .into_iter()
+        .map(|(_, r)| r)
+        .filter(|r| {
+            r.finding.code() == Code::SafetyRelaxation
                 && logged.insert((
                     r.ref_name.clone(),
                     r.path.clone(),
                     r.finding.rule().to_owned(),
                 ))
-            {
-                found.push(r);
-            }
-        }
-    }
-    Ok(found)
+        })
+        .collect())
 }
 
 /// The `safety_relaxation` refusals for `updates` that delete or rewrite a protected branch:
@@ -619,6 +649,19 @@ struct PushView<'a> {
 /// Whether `update` creates a branch: a `refs/heads/*` name whose old value is zero.
 fn created_branch(update: &RefUpdate) -> bool {
     !update.is_delete() && update.old().is_zero() && update.name().starts_with(b"refs/heads/")
+}
+
+/// Whether `against_default` has anything to judge: a ref other than the default branch that
+/// the push creates as a branch or that holds a pass-3 relaxation hit.
+fn judged(default: &str, updates: &[RefUpdate], hits: &[(HitKey, Rejection)]) -> bool {
+    let default_ref = format!("refs/heads/{default}");
+    updates.iter().enumerate().any(|(ri, update)| {
+        update.name() != default_ref.as_bytes()
+            && (created_branch(update)
+                || hits.iter().any(|(k, r)| {
+                    k.ref_index == ri && k.pass == 3 && r.finding.code() == Code::SafetyRelaxation
+                }))
+    })
 }
 
 /// Judges `updates` against the default branch at `base` (its commit). For each ref other than

@@ -5,7 +5,9 @@ use std::path::Path;
 
 use potluck::role::Role;
 use potluck::secret_check::git::{Git, RefUpdate};
-use potluck::secret_check::scan::{HookEnv, Rejection, ScanError, scan, scan_with};
+use potluck::secret_check::scan::{
+    HookEnv, Rejection, ScanError, accepted_relaxations, scan, scan_with,
+};
 
 use crate::common::scratch::Scratch;
 use crate::test_rules::{Act, rules};
@@ -619,4 +621,82 @@ fn a_rule_panic_in_the_created_branch_judgment_fails_the_check() {
     let push = [created(&side, "refs/heads/feat")];
     let got = scan_test(Act::Panic, Role::Write, &git_for(&s), &push);
     assert!(matches!(got, Err(ScanError::Rules)), "{got:?}");
+}
+
+fn accepted(s: &Scratch, default: Option<&str>, updates: &[RefUpdate]) -> Vec<String> {
+    rows(&accepted_relaxations(&rules(Act::Relax), default, updates, &git_for(s)).unwrap())
+}
+
+#[test]
+fn an_admin_merging_mains_relaxation_into_a_branch_is_not_logged() {
+    let (s, old, _, new) = relaxed_main_merged();
+    s.bare_git(&["update-ref", "refs/heads/feat", &new]);
+    let push = [moved(&old, &new, "refs/heads/feat")];
+    assert_eq!(accepted(&s, Some("main"), &push), Vec::<String>::new());
+    assert_eq!(accepted(&s, None, &push), [RELAX_FEAT]);
+}
+
+#[test]
+fn an_admin_relaxing_a_branch_or_creating_a_relaxed_one_is_logged() {
+    let s = Scratch::new();
+    s.write("a.t", b"strict\n");
+    let base = s.commit("strict");
+    s.publish("main");
+    s.branch("feat");
+    s.write("a.t", b"relaxed\n");
+    let relaxed = s.commit("admin relaxes");
+    s.publish("feat");
+    let moved_feat = [moved(&base, &relaxed, "refs/heads/feat")];
+    assert_eq!(accepted(&s, Some("main"), &moved_feat), [RELAX_FEAT]);
+    let created_feat = [created(&relaxed, "refs/heads/feat")];
+    assert_eq!(accepted(&s, Some("main"), &created_feat), [RELAX_FEAT]);
+    assert_eq!(
+        accepted(&s, Some("main"), &[created(&relaxed, "refs/tags/v1")]),
+        Vec::<String>::new()
+    );
+    let text = crate::logs::captured_logs(|| {
+        potluck::secret_check::log_accepted_relaxations(
+            7,
+            "alice",
+            &rules(Act::Relax),
+            Some("main"),
+            &created_feat,
+            &git_for(&s),
+        );
+    });
+    let line = text
+        .lines()
+        .find(|l| l.contains("safety relaxation accepted"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        line.contains("refs/heads/feat") && line.contains("relax_test"),
+        "{line}"
+    );
+}
+
+#[test]
+fn the_recheck_takes_mains_old_value_from_the_push_and_none_for_a_created_main() {
+    let s = Scratch::new();
+    s.write("a.t", b"strict\n");
+    let base = s.commit("strict");
+    s.publish("main");
+    s.write("a.t", b"relaxed\n");
+    let relaxed = s.commit("admin relaxes");
+    s.publish("main");
+    let push = [
+        moved(&base, &relaxed, "refs/heads/main"),
+        created(&relaxed, "refs/heads/copy"),
+    ];
+    assert_eq!(
+        accepted(&s, Some("main"), &push),
+        [
+            "refs/heads/main a.t safety_relaxation relax_test",
+            "refs/heads/copy a.t safety_relaxation relax_test",
+        ]
+    );
+    let push = [
+        created(&relaxed, "refs/heads/main"),
+        created(&relaxed, "refs/heads/copy"),
+    ];
+    assert_eq!(accepted(&s, Some("main"), &push), Vec::<String>::new());
 }

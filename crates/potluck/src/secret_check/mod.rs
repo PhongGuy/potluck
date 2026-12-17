@@ -87,16 +87,18 @@ fn write_report_file(text: &str) {
 }
 
 /// Logs, for a push the server accepted from an admin, one info line "safety relaxation
-/// accepted" per relaxation `accepted_relaxations` finds, with `workspace_id`, `pusher`, the ref
-/// (lossy UTF-8) and the rule. A failed re-check logs one warn line instead and never panics.
+/// accepted" per relaxation `accepted_relaxations` finds against `default_branch`, with
+/// `workspace_id`, `pusher`, the ref (lossy UTF-8) and the rule. A failed re-check logs one warn
+/// line instead and never panics.
 pub fn log_accepted_relaxations(
     workspace_id: i64,
     pusher: &str,
     rules: &dyn RuleSet,
+    default_branch: Option<&str>,
     updates: &[RefUpdate],
     git: &Git,
 ) {
-    match accepted_relaxations(rules, updates, git) {
+    match accepted_relaxations(rules, default_branch, updates, git) {
         Ok(found) => {
             for r in found {
                 let ref_name = String::from_utf8_lossy(r.ref_name());

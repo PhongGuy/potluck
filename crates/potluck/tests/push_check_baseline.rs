@@ -1,11 +1,14 @@
 //! The tip pass's second baseline: a relaxation the default branch already holds is not
 //! refused again when it reaches another branch, judged by the pinned dbento rules.
 
+use std::path::Path;
+
 use potluck::role::Role;
 use potluck::secret_check::git::{Git, RefUpdate};
-use potluck::secret_check::scan::{HookEnv, Rejection, scan};
+use potluck::secret_check::scan::{HookEnv, Rejection, ScanError, scan, scan_with};
 
 use crate::common::scratch::Scratch;
+use crate::test_rules::{Act, rules};
 
 const STRICT: &str = "dbento = 1\n\n[connections.c1]\nengine = \"postgres\"\nhost = \"db1.example.com\"\ndatabase = \"app\"\nuser = \"u1\"\nread_only = true\n\n[connections.c2]\nengine = \"postgres\"\nhost = \"db2.example.com\"\ndatabase = \"app\"\nuser = \"u2\"\nread_only = true\ncolor = \"red\"\n";
 const C3: &str = "\n[connections.c3]\nengine = \"sqlite\"\npath = \"c3.db\"\n";
@@ -236,5 +239,194 @@ fn one_push_moving_main_with_its_own_relaxation_and_a_branch_refuses_both() {
             "refs/heads/main dbento.toml safety_relaxation relax_read_only",
             REFUSED
         ]
+    );
+}
+
+/// a.t "strict" on main; feat forks with b.txt; main then takes a.t "relaxed" as an accepted
+/// push; feat merges main. Returns feat's published tip, main's tip and the staged merge.
+fn relaxed_main_merged() -> (Scratch, String, String, String) {
+    let s = Scratch::new();
+    s.write("a.t", b"strict\n");
+    s.commit("strict");
+    s.publish("main");
+    s.branch("feat");
+    s.write("b.txt", b"b\n");
+    let old = s.commit("feat work");
+    s.publish("feat");
+    s.checkout("main");
+    s.write("a.t", b"relaxed\n");
+    let main = s.commit("admin relaxes");
+    s.publish("main");
+    s.checkout("feat");
+    s.merge("main");
+    let new = s.stage("feat");
+    (s, old, main, new)
+}
+
+fn scan_test(
+    act: Act,
+    role: Role,
+    git: &Git,
+    updates: &[RefUpdate],
+) -> Result<Vec<String>, ScanError> {
+    let env = HookEnv::new(None, false, None)
+        .with_role(role)
+        .with_default_branch("main");
+    scan_with(&env, Some(&rules(act)), updates, git).map(|r| rows(&r))
+}
+
+/// A git that logs each argv to `log`, then runs the isolated git.
+fn counting_git(s: &Scratch, log: &Path) -> Git {
+    let script = s.script(
+        "counting-git",
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            s.isolated_git().display()
+        ),
+    );
+    Git::new(script, Some(s.bare.clone()))
+}
+
+fn spawns(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .map(|t| t.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// A git that exits 128 when its argv matches the shell `pattern`, else runs the isolated git.
+fn failing_git(s: &Scratch, pattern: &str) -> Git {
+    let script = s.script(
+        "failing-git",
+        &format!(
+            "case \"$*\" in {pattern}) echo refused >&2; exit 128;; esac\nexec '{}' \"$@\"\n",
+            s.isolated_git().display()
+        ),
+    );
+    Git::new(script, Some(s.bare.clone()))
+}
+
+const RELAX_FEAT: &str = "refs/heads/feat a.t safety_relaxation relax_test";
+
+#[test]
+fn a_relaxation_already_on_main_is_dropped_but_another_code_at_that_path_is_kept() {
+    let (s, old, _, new) = relaxed_main_merged();
+    let push = [moved(&old, &new, "refs/heads/feat")];
+    assert_eq!(
+        scan_test(Act::PlainAndRelax, Role::Write, &git_for(&s), &push).unwrap(),
+        ["refs/heads/feat a.t secret_value plain"]
+    );
+    assert_eq!(
+        scan_test(Act::Relax, Role::Write, &git_for(&s), &push).unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_git_failure_in_the_baseline_diff_fails_the_check() {
+    let (s, old, main, new) = relaxed_main_merged();
+    let push = [moved(&old, &new, "refs/heads/feat")];
+    let git = failing_git(&s, &format!("diff-tree*{main}*"));
+    let got = scan_test(Act::Relax, Role::Write, &git, &push);
+    assert!(matches!(got, Err(ScanError::Git(_))), "{got:?}");
+}
+
+#[test]
+fn a_failing_default_branch_lookup_fails_the_check() {
+    let (s, old, _, new) = relaxed_main_merged();
+    let push = [moved(&old, &new, "refs/heads/feat")];
+    let got = scan_test(
+        Act::Relax,
+        Role::Write,
+        &failing_git(&s, "rev-parse*"),
+        &push,
+    );
+    assert!(matches!(got, Err(ScanError::Git(_))), "{got:?}");
+}
+
+#[test]
+fn a_default_branch_that_is_not_a_commit_keeps_the_refusal() {
+    let (s, old, _, new) = relaxed_main_merged();
+    let tree = s.bare_git(&["rev-parse", "main^{tree}"]);
+    std::fs::write(s.bare.join("refs/heads/main"), format!("{}\n", tree.trim())).unwrap();
+    let push = [moved(&old, &new, "refs/heads/feat")];
+    assert_eq!(
+        scan_test(Act::Relax, Role::Write, &git_for(&s), &push).unwrap(),
+        [RELAX_FEAT]
+    );
+}
+
+#[test]
+fn the_default_branch_itself_is_judged_against_its_old_tip_only() {
+    let s = Scratch::new();
+    s.write("a.t", b"strict\n");
+    let base = s.commit("strict");
+    s.publish("main");
+    s.write("a.t", b"relaxed\n");
+    s.commit("writer relaxes");
+    let new = s.stage("main");
+    let log = s.dir.path().join("spawns.log");
+    let push = [moved(&base, &new, "refs/heads/main")];
+    assert_eq!(
+        scan_test(Act::Relax, Role::Write, &counting_git(&s, &log), &push).unwrap(),
+        ["refs/heads/main a.t safety_relaxation relax_test"]
+    );
+    assert!(
+        !spawns(&log).iter().any(|l| l.starts_with("rev-parse")),
+        "{:?}",
+        spawns(&log)
+    );
+}
+
+#[test]
+fn a_push_without_a_relaxation_finding_or_by_an_admin_starts_no_baseline_git() {
+    let (s, old, _, new) = relaxed_main_merged();
+    let push = [moved(&old, &new, "refs/heads/feat")];
+    let log = s.dir.path().join("admin.log");
+    assert_eq!(
+        scan_test(Act::Relax, Role::Admin, &counting_git(&s, &log), &push).unwrap(),
+        Vec::<String>::new()
+    );
+    assert!(
+        !spawns(&log).iter().any(|l| l.starts_with("rev-parse")),
+        "{:?}",
+        spawns(&log)
+    );
+    s.write("a.t", b"strict two\n");
+    s.commit("tighten wording");
+    let quiet = s.stage("feat");
+    let log = s.dir.path().join("quiet.log");
+    let push = [moved(&old, &quiet, "refs/heads/feat")];
+    let found = scan_test(Act::Relax, Role::Write, &counting_git(&s, &log), &push).unwrap();
+    assert_eq!(found, Vec::<String>::new());
+    assert!(
+        !spawns(&log).iter().any(|l| l.starts_with("rev-parse")),
+        "{:?}",
+        spawns(&log)
+    );
+}
+
+#[test]
+fn two_branches_merging_main_look_the_default_branch_up_once() {
+    let (s, old, main, new) = relaxed_main_merged();
+    s.bare_git(&["update-ref", "refs/heads/feat2", &old]);
+    let push = [
+        moved(&old, &new, "refs/heads/feat"),
+        moved(&old, &new, "refs/heads/feat2"),
+    ];
+    let log = s.dir.path().join("two.log");
+    let found = scan_test(Act::Relax, Role::Write, &counting_git(&s, &log), &push).unwrap();
+    assert_eq!(found, Vec::<String>::new());
+    let lines = spawns(&log);
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("rev-parse")).count(),
+        1,
+        "{lines:?}"
+    );
+    let baseline = format!("diff-tree -r -z {main} ");
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with(&baseline)).count(),
+        2,
+        "{lines:?}"
     );
 }

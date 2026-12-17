@@ -35,11 +35,14 @@ fn a_replace_ref_does_not_change_what_the_check_reads() {
     let s = Scratch::new();
     let h = staged_history(&s);
     let git = git_for(&s);
-    let merge = [sha(&h.merge)];
-    let real = paths(&git.changed_entries(&merge).unwrap());
-    assert!(real.len() > 1, "the merge lists more than the root does");
-    s.bare_git(&["replace", &h.merge, &h.root]);
-    assert_eq!(paths(&git.changed_entries(&merge).unwrap()), real);
+    let root = [sha(&h.root)];
+    assert_eq!(paths(&git.changed_entries(&root).unwrap()), ["README"]);
+    assert!(
+        git.changed_entries(&[sha(&h.merge)]).unwrap().is_empty(),
+        "the replacement lists nothing"
+    );
+    s.bare_git(&["replace", &h.root, &h.merge]);
+    assert_eq!(paths(&git.changed_entries(&root).unwrap()), ["README"]);
 }
 
 #[test]
@@ -48,10 +51,9 @@ fn changed_entries_cover_merges_roots_and_spaces_and_skip_deletions() {
     let h = staged_history(&s);
     let git = git_for(&s);
     let merge = git.changed_entries(&[sha(&h.merge)]).unwrap();
-    assert_eq!(
-        paths(&merge),
-        ["README", "environments/dev.yml", "notes/with space.txt"],
-        "each parent's side of the merge"
+    assert!(
+        merge.is_empty(),
+        "a clean merge changes nothing against every parent: {merge:?}"
     );
     assert_eq!(
         paths(&git.changed_entries(&[sha(&h.root)]).unwrap()),
@@ -74,7 +76,7 @@ fn changed_entries_cover_merges_roots_and_spaces_and_skip_deletions() {
             .filter(|e| e.path() == b"environments/dev.yml")
             .count(),
         1,
-        "deduplicated across the feat commit and the merge"
+        "listed once, under the feat commit"
     );
 }
 
@@ -203,7 +205,7 @@ fn blobs_stream_in_order_and_skip_missing_names_and_non_blobs() {
 
 #[test]
 fn six_thousand_commits_do_not_deadlock_diff_tree() {
-    // 6000 names in (246 KiB) and 6000 copies of the merge's diff out exceed the pipe buffer.
+    // 6000 names in (246 KiB) and 6000 commit headers out exceed the pipe buffer.
     let s = Scratch::new();
     let h = staged_history(&s);
     let git = git_for(&s);

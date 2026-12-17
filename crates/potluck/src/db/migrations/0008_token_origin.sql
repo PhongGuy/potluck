@@ -4,6 +4,10 @@
 ALTER TABLE tokens ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'
     CHECK (origin IN ('session', 'oidc', 'api', 'unknown'));
 
+-- The backfill probes audit once per token; this index keeps that a lookup and is dropped
+-- after, so the stored schema gains only the column.
+CREATE INDEX audit_target_backfill ON audit (target_kind, target_id, id);
+
 -- A row counts only if it names this token and was written within a minute of it; the newest
 -- such row wins because token ids are reused. No row leaves the token unknown.
 UPDATE tokens SET origin = coalesce((
@@ -21,3 +25,5 @@ UPDATE tokens SET origin = coalesce((
     ORDER BY a.id DESC
     LIMIT 1
 ), 'unknown');
+
+DROP INDEX audit_target_backfill;

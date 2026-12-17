@@ -413,7 +413,9 @@ mod tests {
                  (7, 1, 'early', 'plk_g', x'07', '2026-03-01T10:00:00Z'),
                  (8, 1, 'orphan', 'plk_h', x'08', '2026-03-01T10:00:00Z'),
                  (9, 1, 'edge', 'plk_i', x'09', '2026-03-01T10:00:00Z'),
-                 (10, 1, 'swap', 'plk_j', x'0a', '2026-03-02T09:00:00Z');
+                 (10, 1, 'swap', 'plk_j', x'0a', '2026-03-02T09:00:00Z'),
+                 (11, 1, 'badstamp', 'plk_l', x'0c', 'bad'),
+                 (12, 1, 'badrow', 'plk_m', x'0d', '2026-03-01T10:00:00Z');
              INSERT INTO audit (at, action, actor_kind, target_kind, target_id, target_name, detail) VALUES
                  ('2026-03-01T10:00:00Z', 'token.create', 'system', 'token', 1, 'cli', '{"user":"bob"}'),
                  ('2026-03-01T10:00:01Z', 'session.create', 'user', 'token', 2, 'laptop', NULL),
@@ -426,10 +428,23 @@ mod tests {
                  ('2026-03-01T09:59:59Z', 'token.create', 'system', 'token', 7, 'early', '{"user":"bob"}'),
                  ('2026-03-01T10:01:00Z', 'token.create', 'system', 'token', 9, 'edge', '{"user":"bob"}'),
                  ('2026-03-02T09:00:00Z', 'token.create', 'system', 'token', 10, 'swap', '{"user":"bob"}'),
-                 ('2026-03-02T09:00:00Z', 'session.create', 'user', 'token', 10, 'swap', NULL);"#,
+                 ('2026-03-02T09:00:00Z', 'session.create', 'user', 'token', 10, 'swap', NULL),
+                 ('2026-03-01T10:00:00Z', 'token.create', 'system', 'token', 11, 'badstamp', '{"user":"bob"}'),
+                 ('bad', 'token.create', 'system', 'token', 12, 'badrow', '{"user":"bob"}');"#,
         )
         .unwrap();
         assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 8);
+        let backfill_index: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name = 'audit_target_backfill'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            backfill_index, 0,
+            "the backfill index does not outlive the step"
+        );
         let mut stmt = c
             .prepare("SELECT id, origin FROM tokens ORDER BY id")
             .unwrap();
@@ -438,7 +453,7 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        let expected: [(i64, String); 10] = [
+        let expected: [(i64, String); 12] = [
             (1, "api"),      // token.create
             (2, "session"),  // session.create without detail, 1 s after
             (3, "oidc"),     // session.create with a method
@@ -449,6 +464,8 @@ mod tests {
             (8, "unknown"),  // no row at all
             (9, "api"),      // exactly 60 s after is inside the window
             (10, "session"), // same second: the higher audit id wins, not the action
+            (11, "unknown"), // unparseable created_at
+            (12, "unknown"), // unparseable audit stamp
         ]
         .map(|(id, o)| (id, o.to_owned()));
         assert_eq!(origins, expected);

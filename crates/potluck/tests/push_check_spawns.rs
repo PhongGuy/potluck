@@ -296,10 +296,12 @@ fn a_push_creating_no_branch_only_a_tag_or_by_an_admin_runs_no_created_branch_di
         (
             writer,
             vec![line(&old, "refs/heads/feat"), line(ZERO, "refs/tags/v1")],
+            13,
         ),
-        (admin, vec![line(ZERO, "refs/heads/b1")]),
+        (admin, vec![line(ZERO, "refs/heads/b1")], 7),
     ];
-    for (i, (env, push)) in cases.into_iter().enumerate() {
+    // Each total equals what the check started before created branches were judged.
+    for (i, (env, push, total)) in cases.into_iter().enumerate() {
         let log = s.dir.path().join(format!("case{i}.log"));
         let found = scan_with(
             &env,
@@ -316,5 +318,6 @@ fn a_push_creating_no_branch_only_a_tag_or_by_an_admin_runs_no_created_branch_di
                 .any(|l| l == "diff-tree -r -z --stdin" || l.starts_with("rev-parse")),
             "{lines:?}"
         );
+        assert_eq!(lines.len(), total, "{lines:?}");
     }
 }

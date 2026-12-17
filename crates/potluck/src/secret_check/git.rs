@@ -378,6 +378,20 @@ impl Git {
         Ok(first_tokens(SUB, &out)?.into_iter().collect())
     }
 
+    /// `rev-list --stdin --not --all` with `commits` on stdin: every commit reachable from one
+    /// of them that no ref reaches, the named ones included when no ref reaches them. Empty input
+    /// runs no git.
+    pub fn new_commit_set(&self, commits: &[Sha]) -> Result<HashSet<Sha>, GitCmdError> {
+        const SUB: &str = "rev-list";
+        if commits.is_empty() {
+            return Ok(HashSet::new());
+        }
+        // Names read from stdin stay positive; only `--all` is negated.
+        let args = ["--stdin", "--not", "--all"].map(OsStr::new);
+        let out = self.run(SUB, &args, Some(name_lines(commits)))?;
+        Ok(first_tokens(SUB, &out)?.into_iter().collect())
+    }
+
     /// `cat-file --batch` once over `tags`: each tag's `object` header. Reads any tag size but
     /// holds at most its header line, never an over-cap message. A missing name, a non-tag or a
     /// tag whose first header is not `object <sha>` is `GitCmdError::Output`. Empty input runs

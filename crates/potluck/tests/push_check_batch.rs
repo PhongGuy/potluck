@@ -681,3 +681,32 @@ fn a_format_blob_the_read_does_not_return_fails_closed() {
     );
     assert!(!loose.exists(), "the format read ran");
 }
+
+#[test]
+fn new_commit_set_lists_the_named_commits_no_ref_reaches_in_one_call() {
+    let s = Scratch::new();
+    s.write("README", b"r\n");
+    let old = s.commit("old");
+    s.publish("main");
+    s.write("n.txt", b"n\n");
+    let new = s.stage_commit("new");
+    let set = git_for(&s).new_commit_set(&[sha(&old), sha(&new)]).unwrap();
+    assert!(set.contains(&sha(&new)), "{set:?}");
+    assert!(!set.contains(&sha(&old)), "{set:?}");
+
+    let log = s.dir.path().join("spawns.log");
+    assert!(
+        counting_git(&s, &log)
+            .new_commit_set(&[])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(spawns(&log).is_empty(), "{:?}", spawns(&log));
+    counting_git(&s, &log)
+        .new_commit_set(&[sha(&old), sha(&new)])
+        .unwrap();
+    assert_eq!(
+        spawns(&log),
+        vec!["rev-list --stdin --not --all".to_owned()]
+    );
+}

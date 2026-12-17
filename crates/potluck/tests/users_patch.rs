@@ -1,8 +1,9 @@
 //! Self-service profile and password changes, and admin edits.
 
+use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::common::{TestApp, client, create_user, login, test_app};
+use crate::common::{TestApp, call, client, create_user, login, mint_token, test_app};
 use crate::users::get_users;
 
 async fn patch_user(app: &TestApp, token: &str, username: &str, body: Value) -> (u16, Value) {
@@ -298,4 +299,42 @@ async fn null_still_clears_email_and_role_checks_come_before_the_null_check() {
             "{field}: a non-admin may not touch it at all: {body}"
         );
     }
+}
+
+async fn status_with(app: &TestApp, token: &str) -> u16 {
+    call(&app.url("/tokens"), Method::GET, Some(token), None)
+        .await
+        .0
+}
+
+#[tokio::test]
+async fn changing_ones_own_password_keeps_this_sign_in_and_personal_tokens() {
+    let app = test_app().await;
+    let bob = create_user(&app.db, "bob", "pw-123456", false).await;
+    let here = login(&app, "bob", "pw-123456").await;
+    let elsewhere = login(&app, "bob", "pw-123456").await;
+    let pat = mint_token(&app.db, &bob, "ci", None).await;
+    let (status, body) = patch_user(
+        &app,
+        &here,
+        "bob",
+        json!({"password": "new-pw-12345", "current_password": "pw-123456"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        status_with(&app, &here).await,
+        200,
+        "the caller stays signed in"
+    );
+    assert_eq!(
+        status_with(&app, &elsewhere).await,
+        401,
+        "the other sign-in ended"
+    );
+    assert_eq!(
+        status_with(&app, &pat).await,
+        200,
+        "personal tokens keep working"
+    );
 }

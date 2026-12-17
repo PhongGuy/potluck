@@ -175,6 +175,9 @@ pub(super) async fn patch(
     }
 
     let mut patch = UserPatch::default();
+    if let Some(caller) = caller {
+        patch = patch.keep_token(caller.token_id());
+    }
     if let Some(password) = password {
         // Changing one's own password proves the current one, rate limited like a sign-in.
         if is_self {

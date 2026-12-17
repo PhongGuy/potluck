@@ -182,6 +182,8 @@ pub(crate) struct UserUpdated {
     pub(crate) server_admin: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sessions_ended: Option<usize>,
 }
 
 /// The `user.oidc_link` and `user.oidc_unlink` detail: the IdP subject linked or unlinked.

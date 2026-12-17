@@ -4,6 +4,8 @@ use std::fs;
 
 use crate::common::{jobs, repo_root};
 
+const REGISTRY_IMAGE: &str = "docker.io/library/registry:3.1.4@sha256:41d26afe8fcc6a4207477775043700b6a3af939268b9d5b44b8af9bd6aeef2c0";
+
 pub fn release() -> Vec<(String, String)> {
     jobs(&fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap())
 }
@@ -64,13 +66,14 @@ fn build_runs_natively_on_both_architectures_smokes_and_pushes_by_digest() {
     for needle in [
         "runner: ubuntu-26.04 }",
         "runner: ubuntu-26.04-arm }",
-        "scripts/container-smoke.sh smoke",
-        "push-by-digest=true",
+        "name=${{ steps.meta.outputs.registry }},push-by-digest=true",
         "sbom: true",
         "provenance: mode=max",
         "packages: write",
         "if-no-files-found: error",
-        "docker pull --platform \"linux/$ARCH\" \"$IMAGE@$DIGEST\"",
+        "docker pull --platform \"linux/$ARCH\" \"$REG@$DIGEST\"",
+        "docker image inspect \"$REG@$DIGEST\"",
+        "ENGINE=docker IMAGE=\"$REG@$DIGEST\" scripts/container-smoke.sh smoke",
         ".Config.Healthcheck.Test",
         ".Config.User == \"65532:65532\"",
     ] {
@@ -79,34 +82,116 @@ fn build_runs_natively_on_both_architectures_smokes_and_pushes_by_digest() {
 }
 
 #[test]
-fn merge_tags_the_version_moves_latest_only_on_a_final_release_and_annotates() {
+fn build_builds_once_and_smoke_tests_the_image_it_pushed() {
+    let jobs = release();
+    let build = job(&jobs, "build");
+    assert_eq!(
+        build.matches("docker/build-push-action@").count(),
+        1,
+        "build builds twice"
+    );
+    assert!(!build.contains("load: true"), "build loads a local copy");
+    let push = step(build, "docker/build-push-action@");
+    assert!(push.contains("id: push\n"), "{push}");
+    assert!(!push.contains("if:"), "the build is conditional: {push}");
+    let smoke = step(build, "scripts/container-smoke.sh smoke");
+    for needle in [
+        "DIGEST: ${{ steps.push.outputs.digest }}",
+        "REG: ${{ steps.meta.outputs.registry }}",
+        "ARCH: ${{ matrix.arch }}",
+    ] {
+        assert!(
+            smoke.contains(needle),
+            "the smoke step lacks {needle:?}: {smoke}"
+        );
+    }
+    assert!(
+        !smoke.contains("if:"),
+        "the smoke test is conditional: {smoke}"
+    );
+    let run = &smoke[smoke.find("run: |").expect("no run block")..];
+    assert!(
+        !run.contains("${{"),
+        "the smoke step interpolates an expression: {run}"
+    );
+    assert!(run.find("docker pull").unwrap() < run.find("container-smoke.sh").unwrap());
+    assert!(build.find("id: push").unwrap() < build.find("container-smoke.sh smoke").unwrap());
+    assert!(step(build, "actions/upload-artifact@").contains("if: env.PUBLISH == 'true'"));
+}
+
+#[test]
+fn a_dry_run_pushes_to_a_pinned_registry_on_the_runner() {
+    let jobs = release();
+    let build = job(&jobs, "build");
+    let meta = step(build, "id: meta");
+    for needle in [
+        "if [[ $PUBLISH == true ]]; then reg=$IMAGE; else reg=localhost:5000/potluck; fi",
+        "echo \"registry=$reg\" >> \"$GITHUB_OUTPUT\"",
+    ] {
+        assert!(meta.contains(needle), "meta lacks {needle:?}: {meta}");
+    }
+    let registry = step(build, REGISTRY_IMAGE);
+    assert!(registry.contains("if: env.PUBLISH != 'true'"), "{registry}");
+    assert!(registry.contains("-p 127.0.0.1:5000:5000"), "{registry}");
+    assert!(
+        registry.contains("curl -fsS http://localhost:5000/v2/"),
+        "no wait for the registry: {registry}"
+    );
+    let buildx = step(build, "docker/setup-buildx-action@");
+    for needle in [
+        "version: v0.39.1",
+        "cache-binary: false",
+        "driver-opts: network=host",
+        "[registry.\"localhost:5000\"]",
+        "http = true",
+    ] {
+        assert!(
+            buildx.contains(needle),
+            "setup-buildx lacks {needle:?}: {buildx}"
+        );
+    }
+    assert!(step(build, "docker/login-action@").contains("if: env.PUBLISH == 'true'"));
+    assert!(build.find(REGISTRY_IMAGE).unwrap() < build.find("id: push").unwrap());
+}
+
+#[test]
+fn merge_pushes_the_index_by_digest_only_through_the_script() {
     let jobs = release();
     let merge = job(&jobs, "merge");
     for needle in [
-        "imagetools create",
-        "tags=(-t \"$IMAGE:$REF_NAME\")",
-        "if [[ $REF_NAME =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]; then tags+=(-t \"$IMAGE:latest\"); fi",
-        "index:org.opencontainers.image.source=",
-        "digest: ${{ steps.index.outputs.digest }}",
-        // The index digest step fails closed: no empty or malformed digest reaches manifest, sign or draft.
+        "persist-credentials: false",
+        "packages: write",
+        "version: v0.39.1",
         "set -euo pipefail",
-        "jq -re '.digest | select(test(\"^sha256:[0-9a-f]{64}$\"))'",
+        "digest=$(scripts/release.sh push-index \"$IMAGE\" \"$REF_NAME\" \"${sources[@]}\")",
+        "[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]",
+        "echo \"digest=$digest\" >> \"$GITHUB_OUTPUT\"",
+        "digest: ${{ steps.index.outputs.digest }}",
     ] {
         assert!(merge.contains(needle), "merge lacks {needle:?}");
     }
-    for forbidden in ["Healthcheck", "scripts/"] {
+    for forbidden in [
+        ":latest",
+        "$IMAGE:$REF_NAME",
+        "tags=(",
+        "imagetools create",
+        "Healthcheck",
+    ] {
         assert!(
             !merge.contains(forbidden),
-            "merge asserts after tagging: {forbidden:?}"
+            "merge tags or checks after pushing: {forbidden:?}"
         );
     }
 }
 
 #[test]
-fn the_five_jobs_run_in_order_and_sign_is_the_release_job() {
+fn the_six_jobs_run_in_order_and_sign_is_the_release_job() {
     let jobs = release();
     let names: Vec<&str> = jobs.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["build", "merge", "manifest", "sign", "draft"]);
+    assert_eq!(
+        names,
+        ["build", "merge", "manifest", "sign", "tag", "draft"]
+    );
     let sign = job(&jobs, "sign");
     for needle in [
         "needs: [merge, manifest]",
@@ -137,11 +222,57 @@ fn the_five_jobs_run_in_order_and_sign_is_the_release_job() {
 }
 
 #[test]
+fn tag_runs_after_sign_with_only_the_package_token() {
+    let jobs = release();
+    let tag = job(&jobs, "tag");
+    for needle in [
+        "needs: [merge, sign]",
+        "if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}",
+        "persist-credentials: false",
+        "version: v0.39.1",
+        "password: ${{ secrets.GITHUB_TOKEN }}",
+        "REF_NAME: ${{ github.ref_name }}",
+        "DIGEST: ${{ needs.merge.outputs.digest }}",
+        "scripts/release.sh tag-index \"$IMAGE\" \"$REF_NAME\" \"$DIGEST\"",
+    ] {
+        assert!(tag.contains(needle), "tag lacks {needle:?}");
+    }
+    let permissions: Vec<&str> = tag
+        .lines()
+        .skip_while(|l| *l != "    permissions:")
+        .skip(1)
+        .take_while(|l| l.starts_with("      "))
+        .map(|l| l.split('#').next().unwrap().trim())
+        .collect();
+    assert_eq!(permissions, ["contents: read", "packages: write"]);
+    for forbidden in [
+        "environment:",
+        "id-token",
+        "CARGO_PACKAGER_SIGN",
+        "always()",
+    ] {
+        assert!(!tag.contains(forbidden), "tag has {forbidden:?}");
+    }
+    assert!(
+        tag.lines()
+            .filter(|l| l.contains("secrets."))
+            .all(|l| l.contains("secrets.GITHUB_TOKEN")),
+        "tag reads a secret beyond the job token"
+    );
+    let tagging = step(tag, "tag-index");
+    let run = &tagging[tagging.find("run: ").expect("no run")..];
+    assert!(
+        !run.contains("${{"),
+        "the tag step interpolates an expression: {run}"
+    );
+}
+
+#[test]
 fn draft_writes_notes_with_the_script_attaches_the_signed_manifest_and_only_drafts() {
     let jobs = release();
     let draft = job(&jobs, "draft");
     for needle in [
-        "needs: [merge, sign]",
+        "needs: [merge, sign, tag]",
         "if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}",
         "ATTESTED: ${{ needs.sign.outputs.attested }}",
         "fetch-depth: 0",
@@ -417,12 +548,31 @@ fn the_manifest_artifacts_expire_after_a_day() {
 }
 
 #[test]
-fn the_dry_run_input_says_it_skips_signing() {
+fn the_dry_run_input_says_it_publishes_nothing() {
     let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
     assert!(
-        text.contains(
-            "description: Build and smoke-test only; push, sign, attest and draft nothing\n"
-        ),
+        text.contains("description: Build, push to a registry on the runner and smoke-test only; publish, sign, attest and draft nothing\n"),
         "{text}"
     );
+}
+
+#[test]
+fn the_readme_and_the_workflow_say_when_tags_appear_and_how_to_resume() {
+    let readme = fs::read_to_string(repo_root().join("README.md")).unwrap();
+    assert!(
+        readme.contains("Tags appear only after a release is approved and signed"),
+        "README does not say when tags appear"
+    );
+    let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
+    let header: String = text
+        .lines()
+        .take_while(|l| l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for needle in ["Re-run failed jobs", "never Re-run all jobs"] {
+        assert!(
+            header.contains(needle),
+            "release.yml header lacks {needle:?}: {header}"
+        );
+    }
 }

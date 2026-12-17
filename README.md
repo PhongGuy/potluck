@@ -23,7 +23,7 @@ Potluck is in its 0.x releases and may still change in ways that break existing 
 
 ## Run it
 
-The image is `ghcr.io/phongguy/potluck:latest`, built for amd64 and arm64, with each release also tagged by its version, such as `v0.1.0`. It runs as a non-root user (uid 65532) and keeps everything it stores in one volume mounted at `/data`.
+The image is `ghcr.io/phongguy/potluck:latest`, built for amd64 and arm64, with each release also tagged by its version, such as `v0.1.0`. Tags appear only after a release is approved and signed; `latest` moves to a final release newer than the one it names. It runs as a non-root user (uid 65532) and keeps everything it stores in one volume mounted at `/data`.
 
 The image starts potluck under tini, a minimal init that reaps stray processes and passes stop signals on, so it needs no `--init` flag or `init: true`.
 

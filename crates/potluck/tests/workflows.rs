@@ -277,3 +277,50 @@ fn release_publishes_only_from_version_tags() {
         );
     }
 }
+
+const REGISTRY_IMAGE: &str = "docker.io/library/registry:3.1.4@sha256:41d26afe8fcc6a4207477775043700b6a3af939268b9d5b44b8af9bd6aeef2c0";
+
+#[test]
+fn the_container_job_exercises_the_release_index_steps_against_a_local_registry() {
+    let text = fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let (_, container) = &jobs(&text)[3];
+    for needle in [
+        "docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1",
+        "version: v0.39.1",
+        "cache-binary: false",
+        "driver-opts: network=host",
+        "[registry.\"localhost:5000\"]",
+        "http = true",
+        "run: scripts/release-index-check.sh",
+    ] {
+        assert!(container.contains(needle), "container lacks {needle:?}");
+    }
+    let script = fs::read_to_string(repo_root().join("scripts/release-index-check.sh")).unwrap();
+    for needle in [
+        REGISTRY_IMAGE,
+        "-p 127.0.0.1:5000:5000",
+        "FROM scratch",
+        "push-by-digest=true",
+        "push-index",
+        "tag-index",
+        "tags/list",
+        "imagetools inspect --raw",
+    ] {
+        assert!(
+            script.contains(needle),
+            "release-index-check.sh lacks {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn every_setup_buildx_pins_the_buildx_version() {
+    for (path, text) in workflows() {
+        assert_eq!(
+            text.matches("docker/setup-buildx-action@").count(),
+            text.matches("version: v0.39.1\n").count(),
+            "{}: a setup-buildx runs an unpinned buildx",
+            path.display()
+        );
+    }
+}

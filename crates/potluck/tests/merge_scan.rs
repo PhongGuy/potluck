@@ -48,7 +48,7 @@ fn generic(s: &Scratch, update: RefUpdate) -> Vec<String> {
     rows(&scan(&env, &[update], &git_for(s)).unwrap())
 }
 
-/// The test kind, whose `Act::Plain` reports every `.t` file it is shown, as a writer.
+/// The test kind with `Act::Plain`, which reports every path its check is shown, as a writer.
 fn with_kind(s: &Scratch, update: RefUpdate) -> Vec<String> {
     let env = HookEnv::new(Some("test"), false, None);
     let rules = rules(Act::Plain);
@@ -68,14 +68,23 @@ fn an_evil_merge_that_adds_an_env_file_is_refused() {
 }
 
 #[test]
-fn an_evil_merge_that_changes_a_kind_file_is_refused() {
+fn an_evil_merge_that_changes_and_adds_kind_files_is_refused() {
     let s = Scratch::new();
     let seed = merge_in_progress(&s);
     s.write("a.t", b"neither parent\n");
-    let tip = s.stage_commit("evil merge");
-    assert!(
-        with_kind(&s, moved(&seed, &tip, "refs/heads/main"))
-            .contains(&"refs/heads/main a.t secret_value plain".to_owned())
+    s.write("b.t", b"neither parent\n");
+    s.commit("evil merge");
+    // The later removal keeps the merge's b.t out of every other listing and the tip diff.
+    s.remove("b.t");
+    let tip = s.stage_commit("drop b.t");
+    assert_eq!(
+        with_kind(&s, moved(&seed, &tip, "refs/heads/main")),
+        [
+            "refs/heads/main a.t secret_value plain",
+            "refs/heads/main b.t secret_value plain",
+            "refs/heads/main feat.txt secret_value plain",
+            "refs/heads/main main.txt secret_value plain",
+        ]
     );
 }
 

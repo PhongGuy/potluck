@@ -370,3 +370,58 @@ async fn a_writer_fast_forwarding_a_branch_to_main_is_accepted() {
     ok(a.git(&work, &a.bob, &["merge", "-q", "--ff-only", "origin/main"]));
     ok(a.git(&work, &a.bob, &["push", "-q", "origin", "feat"]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_creating_a_branch_that_relaxes_a_connection_is_refused() {
+    let a = arena().await;
+    a.dbento().await;
+    let work = a.clone_db("bob-db", &a.bob);
+    ok(a.git(&work, &a.bob, &["checkout", "-q", "-b", "feat"]));
+    std::fs::write(work.join("dbento.toml"), db_relaxed(true, false)).unwrap();
+    ok(a.git(&work, &a.bob, &["commit", "-q", "-am", "relax c1"]));
+    let out = failed(a.git(&work, &a.bob, &["push", "origin", "feat"]));
+    assert!(
+        out.contains(
+            "potluck-reject safety_relaxation refs/heads/feat dbento.toml relax_read_only"
+        ),
+        "{out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_relaxed_branch_is_accepted_but_a_writer_branching_from_it_is_refused() {
+    let a = arena().await;
+    let admin = a.dbento().await;
+    ok(a.git(&admin, &a.root, &["checkout", "-q", "-b", "relaxed"]));
+    std::fs::write(admin.join("dbento.toml"), db_relaxed(true, false)).unwrap();
+    ok(a.git(&admin, &a.root, &["commit", "-q", "-am", "relax c1"]));
+    ok(a.git(&admin, &a.root, &["push", "-q", "origin", "relaxed"]));
+    let work = a.clone_db("bob-db", &a.bob);
+    ok(a.git(
+        &work,
+        &a.bob,
+        &["checkout", "-q", "-b", "feat", "origin/relaxed"],
+    ));
+    let out = failed(a.git(&work, &a.bob, &["push", "origin", "feat"]));
+    assert!(
+        out.contains(
+            "potluck-reject safety_relaxation refs/heads/feat dbento.toml relax_read_only"
+        ),
+        "{out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_moving_main_and_creating_a_branch_in_one_push_is_judged_against_the_old_main() {
+    let a = arena().await;
+    a.dbento().await;
+    let work = a.clone_db("bob-db", &a.bob);
+    std::fs::write(work.join("dbento.toml"), db_relaxed(true, false)).unwrap();
+    ok(a.git(&work, &a.bob, &["commit", "-q", "-am", "relax c1"]));
+    ok(a.git(&work, &a.bob, &["branch", "feat"]));
+    let out = failed(a.git(&work, &a.bob, &["push", "origin", "main", "feat"]));
+    for name in ["refs/heads/main", "refs/heads/feat"] {
+        let line = format!("potluck-reject safety_relaxation {name} dbento.toml relax_read_only");
+        assert!(out.contains(&line), "{line} in {out}");
+    }
+}

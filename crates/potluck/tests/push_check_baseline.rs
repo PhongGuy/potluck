@@ -374,9 +374,14 @@ fn a_failing_default_branch_lookup_fails_the_check() {
 #[test]
 fn a_default_branch_that_is_not_a_commit_keeps_the_refusal() {
     let (s, old, _, new) = relaxed_main_merged();
+    let push = [moved(&old, &new, "refs/heads/feat")];
+    // With main a commit the baseline drops the relaxation, so the refusal below is the tree's doing.
+    assert_eq!(
+        scan_test(Act::Relax, Role::Write, &git_for(&s), &push).unwrap(),
+        Vec::<String>::new()
+    );
     let tree = s.bare_git(&["rev-parse", "main^{tree}"]);
     std::fs::write(s.bare.join("refs/heads/main"), format!("{}\n", tree.trim())).unwrap();
-    let push = [moved(&old, &new, "refs/heads/feat")];
     assert_eq!(
         scan_test(Act::Relax, Role::Write, &git_for(&s), &push).unwrap(),
         [RELAX_FEAT]
@@ -699,4 +704,42 @@ fn the_recheck_takes_mains_old_value_from_the_push_and_none_for_a_created_main()
         created(&relaxed, "refs/heads/copy"),
     ];
     assert_eq!(accepted(&s, Some("main"), &push), Vec::<String>::new());
+}
+
+#[test]
+fn a_main_without_a_readable_dbento_toml_is_no_baseline_so_the_writer_is_accepted() {
+    for main_text in [None, Some("this is not toml [[[\n")] {
+        let s = Scratch::new();
+        s.write("README", b"r\n");
+        if let Some(text) = main_text {
+            s.write("dbento.toml", text.as_bytes());
+        }
+        s.commit("main");
+        s.publish("main");
+        s.branch("feat");
+        s.write("dbento.toml", STRICT.as_bytes());
+        let old = s.commit("strict on feat");
+        s.publish("feat");
+        s.write("dbento.toml", c1_relaxed().as_bytes());
+        let new = s.commit("writer relaxes c1");
+        s.stage("feat");
+        let moved_feat = [moved(&old, &new, "refs/heads/feat")];
+        let created_fresh = [created(&new, "refs/heads/fresh")];
+        assert_eq!(
+            scan_dbento(&s, Role::Write, Some("main"), &moved_feat),
+            Vec::<String>::new(),
+            "{main_text:?}"
+        );
+        assert_eq!(
+            scan_dbento(&s, Role::Write, Some("main"), &created_fresh),
+            Vec::<String>::new(),
+            "{main_text:?}"
+        );
+        // Without a default branch the same move relaxes c1, so the case is a real relaxation.
+        assert_eq!(
+            scan_dbento(&s, Role::Write, None, &moved_feat),
+            [REFUSED],
+            "{main_text:?}"
+        );
+    }
 }

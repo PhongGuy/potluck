@@ -13,6 +13,7 @@ use crate::test_rules::{Act, rules};
 const STRICT: &str = "dbento = 1\n\n[connections.c1]\nengine = \"postgres\"\nhost = \"db1.example.com\"\ndatabase = \"app\"\nuser = \"u1\"\nread_only = true\n\n[connections.c2]\nengine = \"postgres\"\nhost = \"db2.example.com\"\ndatabase = \"app\"\nuser = \"u2\"\nread_only = true\ncolor = \"red\"\n";
 const C3: &str = "\n[connections.c3]\nengine = \"sqlite\"\npath = \"c3.db\"\n";
 const REFUSED: &str = "refs/heads/feat dbento.toml safety_relaxation relax_read_only";
+const ZERO: &str = "0000000000000000000000000000000000000000";
 
 fn git_for(s: &Scratch) -> Git {
     Git::new(s.isolated_git(), Some(s.bare.clone()))
@@ -460,4 +461,162 @@ fn two_branches_merging_main_look_the_default_branch_up_once() {
         2,
         "{lines:?}"
     );
+}
+
+fn created(tip: &str, name: &str) -> RefUpdate {
+    moved(ZERO, tip, name)
+}
+
+/// main holds STRICT and is published; the work tree stays on main.
+fn strict_main() -> (Scratch, String) {
+    let s = Scratch::new();
+    s.write("dbento.toml", STRICT.as_bytes());
+    let base = s.commit("strict");
+    s.publish("main");
+    (s, base)
+}
+
+#[test]
+fn a_writer_creating_a_branch_that_relaxes_a_connection_is_refused() {
+    let (s, _) = strict_main();
+    s.branch("feat");
+    s.write("dbento.toml", c1_relaxed().as_bytes());
+    s.commit("relax c1");
+    let push = [created(&s.stage("feat"), "refs/heads/feat")];
+    assert_eq!(scan_dbento(&s, Role::Write, Some("main"), &push), [REFUSED]);
+    assert_eq!(
+        scan_dbento(&s, Role::Admin, Some("main"), &push),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_branch_created_at_another_branchs_admin_relaxed_tip_is_refused() {
+    let (s, _) = strict_main();
+    s.branch("other");
+    s.write("dbento.toml", c1_relaxed().as_bytes());
+    let other = s.commit("admin relaxes c1 on other");
+    s.publish("other");
+    let push = [created(&other, "refs/heads/feat")];
+    assert_eq!(scan_dbento(&s, Role::Write, Some("main"), &push), [REFUSED]);
+}
+
+#[test]
+fn a_branch_created_at_an_old_main_before_a_tightening_is_refused() {
+    let (s, _) = strict_main();
+    s.write("dbento.toml", c1_relaxed().as_bytes());
+    let relaxed = s.commit("admin relaxes c1");
+    s.publish("main");
+    s.write("dbento.toml", STRICT.as_bytes());
+    s.commit("admin tightens c1");
+    s.publish("main");
+    let push = [created(&relaxed, "refs/heads/feat")];
+    assert_eq!(scan_dbento(&s, Role::Write, Some("main"), &push), [REFUSED]);
+}
+
+#[test]
+fn one_push_moving_main_and_creating_a_branch_judges_the_branch_against_the_old_main() {
+    let (s, base) = strict_main();
+    s.write("dbento.toml", c1_relaxed().as_bytes());
+    let new = s.stage_commit("writer relaxes c1");
+    let push = [
+        moved(&base, &new, "refs/heads/main"),
+        created(&new, "refs/heads/feat"),
+    ];
+    assert_eq!(
+        scan_dbento(&s, Role::Write, Some("main"), &push),
+        [
+            "refs/heads/main dbento.toml safety_relaxation relax_read_only",
+            REFUSED
+        ]
+    );
+}
+
+#[test]
+fn main_claimed_as_created_while_it_exists_is_read_from_the_repository() {
+    let (s, _) = strict_main();
+    s.write("dbento.toml", c1_relaxed().as_bytes());
+    let new = s.stage_commit("relax c1");
+    let push = [
+        created(&new, "refs/heads/main"),
+        created(&new, "refs/heads/feat"),
+    ];
+    assert_eq!(scan_dbento(&s, Role::Write, Some("main"), &push), [REFUSED]);
+}
+
+// Pins from here on: each passes today and must keep passing.
+
+#[test]
+fn a_branch_at_mains_tip_or_a_tag_on_a_relaxed_commit_is_accepted() {
+    let (s, base) = strict_main();
+    s.write("dbento.toml", c1_relaxed().as_bytes());
+    let relaxed = s.stage_commit("relax c1");
+    let push = [
+        created(&base, "refs/heads/feat"),
+        created(&relaxed, "refs/tags/v1"),
+    ];
+    assert_eq!(
+        scan_dbento(&s, Role::Write, Some("main"), &push),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn with_main_missing_a_push_creating_main_and_a_branch_is_accepted() {
+    let s = Scratch::new();
+    s.write("dbento.toml", c1_relaxed().as_bytes());
+    let new = s.stage_commit("relaxed from the start");
+    let push = [
+        created(&new, "refs/heads/main"),
+        created(&new, "refs/heads/feat"),
+    ];
+    assert_eq!(
+        scan_dbento(&s, Role::Write, Some("main"), &push),
+        Vec::<String>::new()
+    );
+}
+
+/// a.t "strict" on main; `side` holds a.t "relaxed"; both published. Returns side's tip.
+fn relaxed_side() -> (Scratch, String) {
+    let s = Scratch::new();
+    s.write("a.t", b"strict\n");
+    s.commit("strict");
+    s.publish("main");
+    s.branch("side");
+    s.write("a.t", b"relaxed\n");
+    let side = s.commit("relaxed side");
+    s.publish("side");
+    (s, side)
+}
+
+#[test]
+fn a_created_branch_keeps_only_the_relaxations_of_its_judgment() {
+    let (s, side) = relaxed_side();
+    let branch = [created(&side, "refs/heads/feat")];
+    assert_eq!(
+        scan_test(Act::PlainAndRelax, Role::Write, &git_for(&s), &branch).unwrap(),
+        [RELAX_FEAT]
+    );
+    let tag = [created(&side, "refs/tags/v1")];
+    assert_eq!(
+        scan_test(Act::Relax, Role::Write, &git_for(&s), &tag).unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_git_failure_in_the_created_branch_diff_fails_the_check() {
+    let (s, side) = relaxed_side();
+    let push = [created(&side, "refs/heads/feat")];
+    let git = failing_git(&s, "\"diff-tree -r -z --stdin\"");
+    let got = scan_test(Act::Relax, Role::Write, &git, &push);
+    assert!(matches!(got, Err(ScanError::Git(_))), "{got:?}");
+}
+
+#[test]
+fn a_rule_panic_in_the_created_branch_judgment_fails_the_check() {
+    let (s, side) = relaxed_side();
+    let push = [created(&side, "refs/heads/feat")];
+    let got = scan_test(Act::Panic, Role::Write, &git_for(&s), &push);
+    assert!(matches!(got, Err(ScanError::Rules)), "{got:?}");
 }

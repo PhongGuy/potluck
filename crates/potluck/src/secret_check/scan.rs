@@ -201,7 +201,9 @@ pub fn scan(env: &HookEnv, updates: &[RefUpdate], git: &Git) -> Result<Vec<Rejec
 /// A `safety_relaxation` finding is dropped for an admin pusher.
 /// For anyone else, a tip-pass `safety_relaxation` on a ref other than the default branch is
 /// dropped at each path where the tip pass from the default branch's current tip to the new tip,
-/// as `Role::Write`, finds none; a missing default branch keeps them all.
+/// as `Role::Write`, finds none; a missing default branch keeps them all. A created branch other
+/// than the default is judged by the tip pass from the default branch's pre-push tip, keeping only
+/// `safety_relaxation`; no default branch before the push judges nothing.
 pub fn scan_with(
     env: &HookEnv,
     rules: Option<&dyn RuleSet>,
@@ -372,50 +374,30 @@ pub fn scan_with(
         }
         diffs.push(diff);
     }
-    // A writer's relaxation on another branch is judged again against the default branch's
-    // pre-push tip, and dropped at each path where that judgment finds no relaxation: the change
-    // relaxes nothing a writer could not push there. The default tip is read only if needed.
+    // A writer's relaxations on other branches, and every branch the push creates, are judged
+    // against the default branch's pre-push tip. The tip is read only when something is judged.
     if role != Role::Admin
+        && rules.is_some()
         && let Some(default) = env.default_branch()
     {
         let default_ref = format!("refs/heads/{default}");
-        for (ri, update) in updates.iter().enumerate() {
-            let Some(diff) = diffs[ri].as_deref() else {
-                continue;
+        let judged = updates.iter().enumerate().any(|(ri, update)| {
+            update.name() != default_ref.as_bytes()
+                && (created_branch(update)
+                    || hits.iter().any(|(k, r)| {
+                        k.ref_index == ri
+                            && k.pass == 3
+                            && r.finding.code() == Code::SafetyRelaxation
+                    }))
+        });
+        if judged && let Some(base) = peels.base()? {
+            let push = PushView {
+                kind,
+                updates,
+                peels: &peels,
+                git,
             };
-            if update.name() == default_ref.as_bytes() {
-                continue;
-            }
-            let relaxed: HashSet<&[u8]> = hits
-                .iter()
-                .filter(|(k, r)| {
-                    k.ref_index == ri && k.pass == 3 && r.finding.code() == Code::SafetyRelaxation
-                })
-                .map(|(k, _)| diff[k.entry].path())
-                .collect();
-            if relaxed.is_empty() {
-                continue;
-            }
-            let Some(base) = peels.base()? else {
-                continue;
-            };
-            let (new, _) = peels.get(update.new())?;
-            let against: Vec<TipEntry> = git
-                .tip_diff(&base, &new)?
-                .into_iter()
-                .filter(|e| relaxed.contains(e.path()))
-                .collect();
-            let still: HashSet<Vec<u8>> = tip_pass(kind, update, Some(&against), Role::Write, git)?
-                .into_iter()
-                .filter(|(_, r)| r.finding.code() == Code::SafetyRelaxation)
-                .map(|(_, r)| r.path)
-                .collect();
-            hits.retain(|(k, r)| {
-                k.ref_index != ri
-                    || k.pass != 3
-                    || r.finding.code() != Code::SafetyRelaxation
-                    || still.contains(&r.path)
-            });
+            against_default(&push, default, &base, &diffs, role, &mut hits)?;
         }
     }
     // Only the server names a kind, so a rule set injected without one is never format-checked.
@@ -623,6 +605,113 @@ pub fn tag_rewrites(updates: &[RefUpdate]) -> Vec<Rejection> {
             Some(rejection(u.name(), b"/", "/", finding))
         })
         .collect()
+}
+
+/// What every judgment of one push reads: its rule set, updates, peels and git.
+#[derive(Clone, Copy)]
+struct PushView<'a> {
+    kind: GuardedRules<'a>,
+    updates: &'a [RefUpdate],
+    peels: &'a Peels,
+    git: &'a Git,
+}
+
+/// Whether `update` creates a branch: a `refs/heads/*` name whose old value is zero.
+fn created_branch(update: &RefUpdate) -> bool {
+    !update.is_delete() && update.old().is_zero() && update.name().starts_with(b"refs/heads/")
+}
+
+/// Judges `updates` against the default branch at `base` (its commit). For each ref other than
+/// `refs/heads/<default>` with a tip diff in `diffs`, it drops that ref's pass-3 relaxation hits
+/// at every path where the tip pass from `base` to the new tip, as `Role::Write`, finds none.
+/// For each created `refs/heads/*` other than the default whose new value peels to a commit, it
+/// adds the `safety_relaxation` findings of the tip pass from `base` to that commit, as `role`,
+/// as pass-3 hits. Git and rule errors propagate.
+fn against_default(
+    push: &PushView<'_>,
+    default: &str,
+    base: &Sha,
+    diffs: &[Option<Vec<TipEntry>>],
+    role: Role,
+    hits: &mut Vec<(HitKey, Rejection)>,
+) -> Result<(), ScanError> {
+    let PushView {
+        kind,
+        updates,
+        peels,
+        git,
+    } = *push;
+    let default_ref = format!("refs/heads/{default}");
+    // Drop first: a created ref has no tip diff, so its added hits are never judged twice.
+    for (ri, update) in updates.iter().enumerate() {
+        let Some(diff) = diffs[ri].as_deref() else {
+            continue;
+        };
+        if update.name() == default_ref.as_bytes() {
+            continue;
+        }
+        let relaxed: HashSet<&[u8]> = hits
+            .iter()
+            .filter(|(k, r)| {
+                k.ref_index == ri && k.pass == 3 && r.finding.code() == Code::SafetyRelaxation
+            })
+            .map(|(k, _)| diff[k.entry].path())
+            .collect();
+        if relaxed.is_empty() {
+            continue;
+        }
+        let (new, _) = peels.get(update.new())?;
+        let against: Vec<TipEntry> = git
+            .tip_diff(base, &new)?
+            .into_iter()
+            .filter(|e| relaxed.contains(e.path()))
+            .collect();
+        let still: HashSet<Vec<u8>> = tip_pass(kind, update, Some(&against), Role::Write, git)?
+            .into_iter()
+            .filter(|(_, r)| r.finding.code() == Code::SafetyRelaxation)
+            .map(|(_, r)| r.path)
+            .collect();
+        hits.retain(|(k, r)| {
+            k.ref_index != ri
+                || k.pass != 3
+                || r.finding.code() != Code::SafetyRelaxation
+                || still.contains(&r.path)
+        });
+    }
+    // Then add: every created branch's diff from base comes from one call over the push's
+    // created tips, kept apart from `diffs` so the format pass still reads them as created.
+    let mut created: Vec<usize> = Vec::new();
+    let mut tips: Vec<Sha> = Vec::new();
+    for (ri, update) in updates.iter().enumerate() {
+        if !created_branch(update) || update.name() == default_ref.as_bytes() {
+            continue;
+        }
+        let (new, object) = peels.get(update.new())?;
+        if object == ObjectType::Commit {
+            created.push(ri);
+            tips.push(new);
+        }
+    }
+    let tip_diffs = git.tip_diffs(base, &tips)?;
+    let refs: Vec<(usize, &RefUpdate, &[TipEntry])> = created
+        .iter()
+        .zip(&tip_diffs)
+        .map(|(&ri, diff)| (ri, &updates[ri], diff.as_slice()))
+        .collect();
+    for (ri, at, r) in tip_pass_each(kind, &refs, role, git)? {
+        if r.finding.code() == Code::SafetyRelaxation {
+            hits.push((
+                HitKey {
+                    ref_index: ri,
+                    pass: 3,
+                    entry: at.entry,
+                    finding: at.finding,
+                },
+                r,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Where a hit sorts: by ref, then pass, then entry, then its place among one `check`'s findings.

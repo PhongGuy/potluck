@@ -141,7 +141,9 @@ fn a_dry_run_pushes_to_a_pinned_registry_on_the_runner() {
     for needle in [
         "version: v0.39.1",
         "cache-binary: false",
-        "driver-opts: network=host",
+        "driver-opts: |\n",
+        "            network=host\n",
+        "            image=moby/buildkit:v0.35.2@sha256:",
         "[registry.\"localhost:5000\"]",
         "http = true",
     ] {

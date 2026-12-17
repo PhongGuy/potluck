@@ -201,7 +201,9 @@ pub fn scan(env: &HookEnv, updates: &[RefUpdate], git: &Git) -> Result<Vec<Rejec
 /// A `safety_relaxation` finding is dropped for an admin pusher.
 /// For anyone else, a tip-pass `safety_relaxation` on a ref other than the default branch is
 /// dropped at each path where the tip pass from the default branch's current tip to the new tip,
-/// as `Role::Write`, finds none; a missing default branch keeps them all.
+/// as `Role::Write`, finds none; a missing default branch keeps them all. A created branch other
+/// than the default is judged by the tip pass from the default branch's pre-push tip, keeping only
+/// `safety_relaxation`; no default branch before the push judges nothing.
 pub fn scan_with(
     env: &HookEnv,
     rules: Option<&dyn RuleSet>,
@@ -215,7 +217,12 @@ pub fn scan_with(
     }
     let kind = GuardedRules(rules);
     let role = kind_role(env.role());
-    let peels = Peels::ask(git, updates)?;
+    // A writer's relaxations are judged against the default branch, asked with the peels.
+    let base = env
+        .default_branch()
+        .filter(|_| role != Role::Admin && rules.is_some())
+        .map(|default| format!("refs/heads/{default}"));
+    let peels = Peels::ask(git, updates, base.as_deref())?;
     let new_tags = if env.is_import() {
         NewTags::default()
     } else {
@@ -367,56 +374,21 @@ pub fn scan_with(
         }
         diffs.push(diff);
     }
-    // A writer's relaxation on another branch is judged again against the default branch's
-    // pre-push tip, and dropped at each path where that judgment finds no relaxation: the change
-    // relaxes nothing a writer could not push there. The default tip is looked up once, if needed.
+    // A writer's relaxations on other branches, and every branch the push creates, are judged
+    // against the default branch's pre-push tip. The tip is read only when something is judged.
     if role != Role::Admin
+        && rules.is_some()
         && let Some(default) = env.default_branch()
+        && judged(default, updates, &hits)
+        && let Some(base) = peels.base()?
     {
-        let default_ref = format!("refs/heads/{default}");
-        let mut default_tip: Option<Option<Sha>> = None;
-        for (ri, update) in updates.iter().enumerate() {
-            let Some(diff) = diffs[ri].as_deref() else {
-                continue;
-            };
-            if update.name() == default_ref.as_bytes() {
-                continue;
-            }
-            let relaxed: HashSet<&[u8]> = hits
-                .iter()
-                .filter(|(k, r)| {
-                    k.ref_index == ri && k.pass == 3 && r.finding.code() == Code::SafetyRelaxation
-                })
-                .map(|(k, _)| diff[k.entry].path())
-                .collect();
-            if relaxed.is_empty() {
-                continue;
-            }
-            let base = match &default_tip {
-                Some(tip) => tip.clone(),
-                None => default_tip.insert(git.branch_tip(default)?).clone(),
-            };
-            let Some(base) = base else {
-                continue;
-            };
-            let (new, _) = peels.get(update.new())?;
-            let against: Vec<TipEntry> = git
-                .tip_diff(&base, &new)?
-                .into_iter()
-                .filter(|e| relaxed.contains(e.path()))
-                .collect();
-            let still: HashSet<Vec<u8>> = tip_pass(kind, update, Some(&against), Role::Write, git)?
-                .into_iter()
-                .filter(|(_, r)| r.finding.code() == Code::SafetyRelaxation)
-                .map(|(_, r)| r.path)
-                .collect();
-            hits.retain(|(k, r)| {
-                k.ref_index != ri
-                    || k.pass != 3
-                    || r.finding.code() != Code::SafetyRelaxation
-                    || still.contains(&r.path)
-            });
-        }
+        let push = PushView {
+            kind,
+            updates,
+            peels: &peels,
+            git,
+        };
+        against_default(&push, default, &base, &diffs, role, &mut hits)?;
     }
     // Only the server names a kind, so a rule set injected without one is never format-checked.
     if env.kind().is_some() {
@@ -494,35 +466,75 @@ pub fn scan_with(
 
 /// The safety relaxations a push the server has already accepted would carry for a non-admin:
 /// the tip pass alone over `updates`, as `Role::Write`, keeping only `safety_relaxation`
-/// findings, each once per (ref, path, rule), in update order then tip-pass order. Fails like
-/// `scan_with` on a git error or a failing rule set.
+/// findings, each once per (ref, path, rule), in update order then tip-pass order. With a
+/// `default_branch`, those are judged against it as `scan_with` judges a writer's, from the old
+/// value of its update in `updates` (zero: no judgment), else its current tip; `None` judges
+/// nothing. Fails like `scan_with` on a git error or a failing rule set.
 pub fn accepted_relaxations(
     rules: &dyn RuleSet,
+    default_branch: Option<&str>,
     updates: &[RefUpdate],
     git: &Git,
 ) -> Result<Vec<Rejection>, ScanError> {
     if guarded(|| rules.abi())? != RULES_ABI {
         return Err(ScanError::Rules);
     }
-    let mut found = Vec::new();
+    let kind = GuardedRules(Some(rules));
+    let mut hits: Vec<(HitKey, Rejection)> = Vec::new();
+    let mut diffs = Vec::with_capacity(updates.len());
+    for (ri, update) in updates.iter().enumerate() {
+        let diff = ref_tip_diff(kind, update, git)?;
+        for (at, r) in tip_pass(kind, update, diff.as_deref(), Role::Write, git)? {
+            hits.push((
+                HitKey {
+                    ref_index: ri,
+                    pass: 3,
+                    entry: at.entry,
+                    finding: at.finding,
+                },
+                r,
+            ));
+        }
+        diffs.push(diff);
+    }
+    if let Some(default) = default_branch
+        && judged(default, updates, &hits)
+    {
+        // The push has landed, so the default branch's pre-push tip is its update's old value.
+        let default_ref = format!("refs/heads/{default}");
+        let rev = match updates.iter().find(|u| u.name() == default_ref.as_bytes()) {
+            Some(update) if update.old().is_zero() => None,
+            Some(update) => Some(update.old().to_string()),
+            None => Some(default_ref),
+        };
+        if let Some(rev) = rev {
+            let peels = Peels::ask(git, updates, Some(&rev))?;
+            if let Some(base) = peels.base()? {
+                let push = PushView {
+                    kind,
+                    updates,
+                    peels: &peels,
+                    git,
+                };
+                against_default(&push, default, &base, &diffs, Role::Write, &mut hits)?;
+            }
+        }
+    }
+    hits.sort_by_key(|(key, _)| *key);
     // Two tip entries may yield a finding at the same path, so the key guards against a repeat.
     let mut logged: HashSet<(Vec<u8>, Vec<u8>, String)> = HashSet::new();
-    for update in updates {
-        let kind = GuardedRules(Some(rules));
-        let diff = ref_tip_diff(kind, update, git)?;
-        for (_, r) in tip_pass(kind, update, diff.as_deref(), Role::Write, git)? {
-            if r.finding.code() == Code::SafetyRelaxation
+    Ok(hits
+        .into_iter()
+        .map(|(_, r)| r)
+        .filter(|r| {
+            r.finding.code() == Code::SafetyRelaxation
                 && logged.insert((
                     r.ref_name.clone(),
                     r.path.clone(),
                     r.finding.rule().to_owned(),
                 ))
-            {
-                found.push(r);
-            }
-        }
-    }
-    Ok(found)
+        })
+        .collect())
 }
 
 /// The `safety_relaxation` refusals for `updates` that delete or rewrite a protected branch:
@@ -625,6 +637,126 @@ pub fn tag_rewrites(updates: &[RefUpdate]) -> Vec<Rejection> {
         .collect()
 }
 
+/// What every judgment of one push reads: its rule set, updates, peels and git.
+#[derive(Clone, Copy)]
+struct PushView<'a> {
+    kind: GuardedRules<'a>,
+    updates: &'a [RefUpdate],
+    peels: &'a Peels,
+    git: &'a Git,
+}
+
+/// Whether `update` creates a branch: a `refs/heads/*` name whose old value is zero.
+fn created_branch(update: &RefUpdate) -> bool {
+    !update.is_delete() && update.old().is_zero() && update.name().starts_with(b"refs/heads/")
+}
+
+/// Whether `against_default` has anything to judge: a ref other than the default branch that
+/// the push creates as a branch or that holds a pass-3 relaxation hit.
+fn judged(default: &str, updates: &[RefUpdate], hits: &[(HitKey, Rejection)]) -> bool {
+    let default_ref = format!("refs/heads/{default}");
+    updates.iter().enumerate().any(|(ri, update)| {
+        update.name() != default_ref.as_bytes()
+            && (created_branch(update)
+                || hits.iter().any(|(k, r)| {
+                    k.ref_index == ri && k.pass == 3 && r.finding.code() == Code::SafetyRelaxation
+                }))
+    })
+}
+
+/// Judges `updates` against the default branch at `base` (its commit). For each ref other than
+/// `refs/heads/<default>` with a tip diff in `diffs`, it drops that ref's pass-3 relaxation hits
+/// at every path where the tip pass from `base` to the new tip, as `Role::Write`, finds none.
+/// For each created `refs/heads/*` other than the default whose new value peels to a commit, it
+/// adds the `safety_relaxation` findings of the tip pass from `base` to that commit, as `role`,
+/// as pass-3 hits. Git and rule errors propagate.
+fn against_default(
+    push: &PushView<'_>,
+    default: &str,
+    base: &Sha,
+    diffs: &[Option<Vec<TipEntry>>],
+    role: Role,
+    hits: &mut Vec<(HitKey, Rejection)>,
+) -> Result<(), ScanError> {
+    let PushView {
+        kind,
+        updates,
+        peels,
+        git,
+    } = *push;
+    let default_ref = format!("refs/heads/{default}");
+    // Drop first: a created ref has no tip diff, so its added hits are never judged twice.
+    for (ri, update) in updates.iter().enumerate() {
+        let Some(diff) = diffs[ri].as_deref() else {
+            continue;
+        };
+        if update.name() == default_ref.as_bytes() {
+            continue;
+        }
+        let relaxed: HashSet<&[u8]> = hits
+            .iter()
+            .filter(|(k, r)| {
+                k.ref_index == ri && k.pass == 3 && r.finding.code() == Code::SafetyRelaxation
+            })
+            .map(|(k, _)| diff[k.entry].path())
+            .collect();
+        if relaxed.is_empty() {
+            continue;
+        }
+        let (new, _) = peels.get(update.new())?;
+        let against: Vec<TipEntry> = git
+            .tip_diff(base, &new)?
+            .into_iter()
+            .filter(|e| relaxed.contains(e.path()))
+            .collect();
+        let still: HashSet<Vec<u8>> = tip_pass(kind, update, Some(&against), Role::Write, git)?
+            .into_iter()
+            .filter(|(_, r)| r.finding.code() == Code::SafetyRelaxation)
+            .map(|(_, r)| r.path)
+            .collect();
+        hits.retain(|(k, r)| {
+            k.ref_index != ri
+                || k.pass != 3
+                || r.finding.code() != Code::SafetyRelaxation
+                || still.contains(&r.path)
+        });
+    }
+    // Then add: every created branch's diff from base comes from one call over the push's
+    // created tips, kept apart from `diffs` so the format pass still reads them as created.
+    let mut created: Vec<usize> = Vec::new();
+    let mut tips: Vec<Sha> = Vec::new();
+    for (ri, update) in updates.iter().enumerate() {
+        if !created_branch(update) || update.name() == default_ref.as_bytes() {
+            continue;
+        }
+        let (new, object) = peels.get(update.new())?;
+        if object == ObjectType::Commit {
+            created.push(ri);
+            tips.push(new);
+        }
+    }
+    let tip_diffs = git.tip_diffs(base, &tips)?;
+    let refs: Vec<(usize, &RefUpdate, &[TipEntry])> = created
+        .iter()
+        .zip(&tip_diffs)
+        .map(|(&ri, diff)| (ri, &updates[ri], diff.as_slice()))
+        .collect();
+    for (ri, at, r) in tip_pass_each(kind, &refs, role, git)? {
+        if r.finding.code() == Code::SafetyRelaxation {
+            hits.push((
+                HitKey {
+                    ref_index: ri,
+                    pass: 3,
+                    entry: at.entry,
+                    finding: at.finding,
+                },
+                r,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Where a hit sorts: by ref, then pass, then entry, then its place among one `check`'s findings.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct HitKey {
@@ -699,11 +831,31 @@ fn tip_pass(
     let Some(diff) = diff else {
         return Ok(Vec::new());
     };
-    let mut entries = Vec::new();
-    for (ei, entry) in diff.iter().enumerate() {
-        let lossy = entry.path_lossy();
-        if (entry.old().is_some() || entry.new().is_some()) && kind.reads(&lossy)? {
-            entries.push((ei, entry, lossy));
+    let found = tip_pass_each(kind, &[(0, update, diff)], role, git)?;
+    Ok(found.into_iter().map(|(_, at, r)| (at, r)).collect())
+}
+
+/// One tip-pass entry to judge: its update index and update, its entry index and entry in that
+/// update's diff, and the entry's lossy path.
+type TipItem<'a> = (usize, &'a RefUpdate, usize, &'a TipEntry, String);
+
+/// The tip pass over several refs at once: `refs` holds (update index, update, diff) in update
+/// order. One `blob_sizes` over every read side of every ref, then batches up to
+/// TIP_BLOB_BUDGET across refs, one `for_each_blob` each. Hits come in refs order, then entry
+/// order, then `check` order.
+fn tip_pass_each(
+    kind: GuardedRules<'_>,
+    refs: &[(usize, &RefUpdate, &[TipEntry])],
+    role: Role,
+    git: &Git,
+) -> Result<Vec<(usize, TipHit, Rejection)>, ScanError> {
+    let mut entries: Vec<TipItem<'_>> = Vec::new();
+    for &(ri, update, diff) in refs {
+        for (ei, entry) in diff.iter().enumerate() {
+            let lossy = entry.path_lossy();
+            if (entry.old().is_some() || entry.new().is_some()) && kind.reads(&lossy)? {
+                entries.push((ri, update, ei, entry, lossy));
+            }
         }
     }
     if entries.is_empty() {
@@ -711,7 +863,7 @@ fn tip_pass(
     }
     let names: HashSet<Sha> = entries
         .iter()
-        .flat_map(|(_, e, _)| e.old().into_iter().chain(e.new()))
+        .flat_map(|(_, _, _, e, _)| e.old().into_iter().chain(e.new()))
         .cloned()
         .collect();
     let names: Vec<Sha> = names.into_iter().collect();
@@ -725,11 +877,11 @@ fn tip_pass(
     // at or under the cap are held together, up to TIP_BLOB_BUDGET bytes. A batch closes
     // before the entry that would take it past the budget; every entry fits an empty one.
     let mut found = Vec::new();
-    let mut batch: Vec<&(usize, &TipEntry, String)> = Vec::new();
+    let mut batch: Vec<&TipItem<'_>> = Vec::new();
     let mut blobs: HashSet<Sha> = HashSet::new();
     let mut held = 0;
     for item in &entries {
-        let (_, entry, _) = item;
+        let (_, _, _, entry, _) = item;
         let mut own: Vec<&Sha> = entry.old().into_iter().chain(entry.new()).collect();
         own.retain(|sha| size(sha) <= generic::MAX_CONTENT_BYTES);
         own.dedup();
@@ -739,7 +891,7 @@ fn tip_pass(
             .map(|sha| size(sha))
             .sum();
         if !batch.is_empty() && held + cost > TIP_BLOB_BUDGET {
-            judge_tip_batch(kind, update, role, git, &batch, &blobs, &mut found)?;
+            judge_tip_batch(kind, role, git, &batch, &blobs, &mut found)?;
             batch.clear();
             blobs.clear();
             held = 0;
@@ -751,20 +903,20 @@ fn tip_pass(
         }
         batch.push(item);
     }
-    judge_tip_batch(kind, update, role, git, &batch, &blobs, &mut found)?;
+    judge_tip_batch(kind, role, git, &batch, &blobs, &mut found)?;
     Ok(found)
 }
 
 /// Reads one tip-pass batch's `blobs` in a single stream and runs `check` on each of its
-/// entries in order, pushing findings onto `found`; the bytes are dropped on return.
+/// entries in order, pushing findings named by each entry's own ref onto `found`; the bytes
+/// are dropped on return.
 fn judge_tip_batch(
     kind: GuardedRules<'_>,
-    update: &RefUpdate,
     role: Role,
     git: &Git,
-    batch: &[&(usize, &TipEntry, String)],
+    batch: &[&TipItem<'_>],
     blobs: &HashSet<Sha>,
-    found: &mut Vec<(TipHit, Rejection)>,
+    found: &mut Vec<(usize, TipHit, Rejection)>,
 ) -> Result<(), ScanError> {
     let names: Vec<Sha> = blobs.iter().cloned().collect();
     let mut read: HashMap<Sha, Vec<u8>> = HashMap::with_capacity(names.len());
@@ -781,14 +933,18 @@ fn judge_tip_batch(
             None => Err(no_size()),
         }
     };
-    for (ei, entry, lossy) in batch {
+    for (ri, update, ei, entry, lossy) in batch {
         let change = Change::tip(lossy, side(entry.old())?, side(entry.new())?, role);
         for (fi, finding) in kind.check(&change)?.into_iter().enumerate() {
             let at = TipHit {
                 entry: *ei,
                 finding: fi,
             };
-            found.push((at, rejection(update.name(), entry.path(), lossy, finding)));
+            found.push((
+                *ri,
+                at,
+                rejection(update.name(), entry.path(), lossy, finding),
+            ));
         }
     }
     Ok(())
@@ -915,15 +1071,20 @@ fn format_pass(
     Ok(refused)
 }
 
-/// The peel of every non-delete update's new value, asked of git once per push. A name's own
-/// failure is kept and raised at the first ref that reads it, where a per-ref peel would fail.
-struct Peels(HashMap<Sha, KeptPeel>);
+/// The peel of every non-delete update's new value, and the default branch's commit when asked,
+/// asked of git once per push. A name's own failure is kept and raised at the first read of it,
+/// where a per-ref peel would fail.
+struct Peels {
+    map: HashMap<Sha, KeptPeel>,
+    base: Result<Option<Sha>, (&'static str, String)>,
+}
 
 /// A peel, or the subcommand and detail of its failure, rebuilt on each read.
 type KeptPeel = Result<(Sha, ObjectType), (&'static str, String)>;
 
 impl Peels {
-    fn ask(git: &Git, updates: &[RefUpdate]) -> Result<Peels, ScanError> {
+    /// Asks for `base` too when given and the push has a non-delete update; else it stays `None`.
+    fn ask(git: &Git, updates: &[RefUpdate], base: Option<&str>) -> Result<Peels, ScanError> {
         let mut names: Vec<Sha> = Vec::new();
         let mut distinct: HashSet<&Sha> = HashSet::new();
         for update in updates.iter().filter(|u| !u.is_delete()) {
@@ -931,7 +1092,18 @@ impl Peels {
                 names.push(update.new().clone());
             }
         }
-        let answers = git.peel_each(&names)?;
+        let (answers, base) = match base.filter(|_| !names.is_empty()) {
+            Some(rev) => {
+                let (answers, commit) = git.peel_each_and_commit(&names, rev)?;
+                let kept = match commit {
+                    Ok(tip) => Ok(tip),
+                    Err(GitCmdError::Output { subcommand, detail }) => Err((subcommand, detail)),
+                    Err(other) => return Err(ScanError::Git(other)),
+                };
+                (answers, kept)
+            }
+            None => (git.peel_each(&names)?, Ok(None)),
+        };
         let mut map = HashMap::with_capacity(names.len());
         for (name, answer) in names.into_iter().zip(answers) {
             // A per-name failure is only ever an unreadable reply line; anything else fails now.
@@ -942,12 +1114,23 @@ impl Peels {
             };
             map.insert(name, kept);
         }
-        Ok(Peels(map))
+        Ok(Peels { map, base })
+    }
+
+    /// The default branch's commit, `None` when not asked or missing; a kept failure fails here.
+    fn base(&self) -> Result<Option<Sha>, ScanError> {
+        match &self.base {
+            Ok(tip) => Ok(tip.clone()),
+            Err((subcommand, detail)) => Err(ScanError::Git(GitCmdError::Output {
+                subcommand,
+                detail: detail.clone(),
+            })),
+        }
     }
 
     /// The peel of `sha`, which must be one of the asked names; any other fails closed.
     fn get(&self, sha: &Sha) -> Result<(Sha, ObjectType), ScanError> {
-        match self.0.get(sha) {
+        match self.map.get(sha) {
             Some(Ok(peeled)) => Ok(peeled.clone()),
             Some(Err((subcommand, detail))) => Err(ScanError::Git(GitCmdError::Output {
                 subcommand,
@@ -976,7 +1159,7 @@ impl NewTags {
         let mut tips: Vec<Sha> = Vec::new();
         let mut distinct: HashSet<&Sha> = HashSet::new();
         for update in updates.iter().filter(|u| !u.is_delete()) {
-            if let Some(Ok((target, _))) = peels.0.get(update.new())
+            if let Some(Ok((target, _))) = peels.map.get(update.new())
                 && target != update.new()
                 && distinct.insert(update.new())
             {

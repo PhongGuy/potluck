@@ -106,14 +106,14 @@ pub(crate) async fn recheck_admin_push(
     recheck(state.git(), state.db(), push, rules, repo, updates).await;
 }
 
-/// The re-check itself over `repo` on a blocking thread: `log_accepted_relaxations` when `rules`
-/// is given, then `log_default_branch_rewrites`, `log_default_branch_missing`,
-/// `log_foreign_refs` and `log_tag_rewrites`,
-/// holding one of the engine's process slots throughout and with each git child under the
-/// engine's run limit. It waits for a slot without a timeout: the push is accepted, so its audit
-/// line should not drop under load. A re-check that cannot finish logs the warn line. The
-/// findings of the last four then go to `Db::record_relaxations` in one call; a failed write
-/// logs at error and a workspace already gone logs at warn, and neither fails anything.
+/// The re-check itself over `repo` on a blocking thread: `log_accepted_relaxations` against the
+/// workspace's default branch when `rules` is given, then `log_default_branch_rewrites`,
+/// `log_default_branch_missing`, `log_foreign_refs` and `log_tag_rewrites`, holding one of the
+/// engine's process slots throughout and with each git child under the engine's run limit. It
+/// waits for a slot without a timeout: the push is accepted, so its audit line should not drop
+/// under load. A re-check that cannot finish logs the warn line. The findings of the last four
+/// then go to `Db::record_relaxations` in one call; a failed write logs at error and a workspace
+/// already gone logs at warn, and neither fails anything.
 pub(crate) async fn recheck(
     engine: &GitEngine,
     db: &Db,
@@ -138,6 +138,7 @@ pub(crate) async fn recheck(
                     workspace_id,
                     &owned,
                     rules,
+                    default_branch.as_deref(),
                     &updates,
                     &git,
                 );

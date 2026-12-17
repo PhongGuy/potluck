@@ -48,7 +48,7 @@ fn quiet_hook_child() {
     let update = RefUpdate::parse_line(format!("{old} {new} refs/heads/main").as_bytes()).unwrap();
     let git = Git::new(s.isolated_git(), Some(s.bare.clone()));
     assert!(matches!(
-        accepted_relaxations(&rules(Act::Panic), &[update], &git),
+        accepted_relaxations(&rules(Act::Panic), None, &[update], &git),
         Err(ScanError::Rules)
     ));
     let unrelated = std::thread::spawn(|| panic!("UNRELATED-PANIC")).join();

@@ -227,3 +227,97 @@ fn only_a_created_tag_on_a_commit_asks_which_commits_are_reachable() {
     scan_with(&env, Some(&rules), &[light], &counting_git(&s, &log)).unwrap();
     assert_eq!(reach_calls(&log), 2, "{:?}", spawns(&log));
 }
+
+#[test]
+fn fifty_branches_created_beside_an_existing_main_add_one_diff_and_one_blob_read() {
+    let s = Scratch::new();
+    s.write("a.t", b"strict\n");
+    s.commit("strict");
+    s.publish("main");
+    let mut updates = Vec::new();
+    for i in 0..50 {
+        s.write("a.t", format!("strict {i}\n").as_bytes());
+        let c = s.commit(&format!("c{i}"));
+        s.work_git(&["branch", &format!("b{i}")]);
+        updates
+            .push(RefUpdate::parse_line(format!("{ZERO} {c} refs/heads/b{i}").as_bytes()).unwrap());
+    }
+    s.stage("b49");
+    let env = HookEnv::new(None, false, None)
+        .with_role(Role::Write)
+        .with_default_branch("main");
+    let log = s.dir.path().join("spawns.log");
+    let found = scan_with(
+        &env,
+        Some(&rules(Act::Relax)),
+        &updates,
+        &counting_git(&s, &log),
+    )
+    .unwrap();
+    assert!(found.is_empty(), "{found:?}");
+    let lines = spawns(&log);
+    let batched = lines
+        .iter()
+        .filter(|l| l.as_str() == "diff-tree -r -z --stdin")
+        .count();
+    assert_eq!(batched, 1, "{lines:?}");
+    let per_ref = lines
+        .iter()
+        .filter(|l| l.starts_with("diff-tree -r -z ") && l.as_str() != "diff-tree -r -z --stdin")
+        .count();
+    assert_eq!(per_ref, 0, "{lines:?}");
+    // Two per ref plus six, then the batched diff, the sizes and one blob batch.
+    assert!(
+        lines.len() <= 2 * 50 + 9,
+        "{} spawns: {lines:?}",
+        lines.len()
+    );
+}
+
+#[test]
+fn a_push_creating_no_branch_only_a_tag_or_by_an_admin_runs_no_created_branch_diff() {
+    let s = Scratch::new();
+    s.write("a.t", b"strict\n");
+    let old = s.commit("strict");
+    s.publish("main");
+    s.branch("feat");
+    s.publish("feat");
+    s.write("a.t", b"strict two\n");
+    let new = s.commit("tighten wording");
+    s.stage("feat");
+    let line = |old: &str, name: &str| {
+        RefUpdate::parse_line(format!("{old} {new} {name}").as_bytes()).unwrap()
+    };
+    let writer = HookEnv::new(None, false, None)
+        .with_role(Role::Write)
+        .with_default_branch("main");
+    let admin = writer.clone().with_role(Role::Admin);
+    let cases = [
+        (
+            writer,
+            vec![line(&old, "refs/heads/feat"), line(ZERO, "refs/tags/v1")],
+            13,
+        ),
+        (admin, vec![line(ZERO, "refs/heads/b1")], 7),
+    ];
+    // Each total equals what the check started before created branches were judged.
+    for (i, (env, push, total)) in cases.into_iter().enumerate() {
+        let log = s.dir.path().join(format!("case{i}.log"));
+        let found = scan_with(
+            &env,
+            Some(&rules(Act::Relax)),
+            &push,
+            &counting_git(&s, &log),
+        )
+        .unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        let lines = spawns(&log);
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l == "diff-tree -r -z --stdin" || l.starts_with("rev-parse")),
+            "{lines:?}"
+        );
+        assert_eq!(lines.len(), total, "{lines:?}");
+    }
+}

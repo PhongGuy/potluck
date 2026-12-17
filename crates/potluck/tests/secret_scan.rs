@@ -998,11 +998,15 @@ fn an_import_update_still_gets_the_tip_pass() {
 }
 
 #[test]
-fn a_created_ref_has_no_baseline_and_a_delete_is_not_checked() {
+fn a_created_branch_is_judged_against_the_default_branch_a_tag_and_a_delete_are_not() {
     let s = Scratch::new();
     s.write("a.t", b"relaxed\n");
     let tip = s.stage_commit("relaxed from the start");
-    assert!(relax_rows(&s, Role::Write, update(&tip, "refs/heads/main")).is_empty());
+    assert_eq!(
+        relax_rows(&s, Role::Write, update(&tip, "refs/heads/main")),
+        RELAXED
+    );
+    assert!(relax_rows(&s, Role::Write, update(&tip, "refs/tags/v1")).is_empty());
     assert!(relax_rows(&s, Role::Write, moved(&tip, ZERO, "refs/heads/main")).is_empty());
 }
 
@@ -1181,6 +1185,7 @@ fn accepted_relaxations_reports_only_the_relaxing_updates() {
     s.publish("main");
     let got = potluck::secret_check::scan::accepted_relaxations(
         &rules(Act::Relax),
+        None,
         &[
             moved(&old, &new, "refs/heads/main"),
             update(&new, "refs/heads/copy"),
@@ -1205,6 +1210,7 @@ fn an_accepted_relaxation_is_logged_with_workspace_ref_user_and_rule() {
             7,
             "alice",
             &rules(Act::Relax),
+            None,
             &[moved(&old, &new, "refs/heads/main")],
             &git_for(&s),
         );
@@ -1228,6 +1234,7 @@ fn an_accepted_relaxation_is_logged_with_workspace_ref_user_and_rule() {
             7,
             "alice",
             &rules(Act::Relax),
+            None,
             &[moved(&old, &new, "refs/heads/main")],
             &broken,
         );
@@ -1372,6 +1379,7 @@ fn accepted_relaxations_keeps_a_relaxation_that_follows_another_finding() {
     s.publish("main");
     let got = potluck::secret_check::scan::accepted_relaxations(
         &rules(Act::PlainAndRelax),
+        None,
         &[moved(&old, &new, "refs/heads/main")],
         &git_for(&s),
     )
@@ -1394,6 +1402,7 @@ fn every_relaxing_rule_under_every_ref_is_logged_once() {
     ];
     let got = potluck::secret_check::scan::accepted_relaxations(
         &rules(Act::TwoRelaxations),
+        None,
         &updates,
         &git_for(&s),
     )
@@ -1412,6 +1421,7 @@ fn every_relaxing_rule_under_every_ref_is_logged_once() {
             7,
             "alice",
             &rules(Act::TwoRelaxations),
+            None,
             &updates,
             &git_for(&s),
         );

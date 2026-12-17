@@ -422,6 +422,7 @@ fn an_admin_relaxation_is_accepted_then_logged_by_the_recheck() {
             7,
             "alice",
             potluck::kinds::by_name("dbento").expect("dbento is registered"),
+            None,
             &[update],
             &git,
         );
@@ -457,6 +458,7 @@ fn an_admin_push_relaxing_two_rules_is_accepted_and_logs_both() {
             7,
             "alice",
             potluck::kinds::by_name("dbento").expect("dbento is registered"),
+            None,
             &[update],
             &git,
         );

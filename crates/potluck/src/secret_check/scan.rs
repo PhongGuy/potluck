@@ -368,8 +368,8 @@ pub fn scan_with(
         diffs.push(diff);
     }
     // A writer's relaxation on another branch is judged again against the default branch's
-    // pre-push tip, and dropped at each path where that judgment finds no relaxation: the
-    // default branch already holds it. The default tip is looked up once, and only when needed.
+    // pre-push tip, and dropped at each path where that judgment finds no relaxation: the change
+    // relaxes nothing a writer could not push there. The default tip is looked up once, if needed.
     if role != Role::Admin
         && let Some(default) = env.default_branch()
     {

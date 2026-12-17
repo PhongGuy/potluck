@@ -1,5 +1,5 @@
-//! The tip pass's second baseline: a relaxation the default branch already holds is not
-//! refused again when it reaches another branch, judged by the pinned dbento rules.
+//! The tip pass's second baseline: a branch change that relaxes nothing compared with the
+//! default branch is not refused, judged by the pinned dbento rules.
 
 use std::path::Path;
 
@@ -135,7 +135,7 @@ fn a_writer_fast_forwarding_a_branch_to_main_is_accepted() {
     );
 }
 
-// Pins from here on: each is refused today and must stay refused.
+// Pins from here on: each must stay refused.
 
 #[test]
 fn a_merge_resolution_relaxing_a_second_connection_is_refused() {

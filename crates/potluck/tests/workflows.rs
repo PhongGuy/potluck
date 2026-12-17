@@ -288,7 +288,9 @@ fn the_container_job_exercises_the_release_index_steps_against_a_local_registry(
         "docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1",
         "version: v0.39.1",
         "cache-binary: false",
-        "driver-opts: network=host",
+        "driver-opts: |\n",
+        "            network=host\n",
+        "            image=moby/buildkit:v0.35.2@sha256:",
         "[registry.\"localhost:5000\"]",
         "http = true",
         "run: scripts/release-index-check.sh",
@@ -309,6 +311,29 @@ fn the_container_job_exercises_the_release_index_steps_against_a_local_registry(
         assert!(
             script.contains(needle),
             "release-index-check.sh lacks {needle:?}"
+        );
+    }
+}
+
+const BUILDKIT_IMAGE: &str = "image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c";
+
+// The builder that produces a release image is named by version and index digest, like the
+// actions and the base images, so a moved upstream tag cannot change it.
+#[test]
+fn every_setup_buildx_names_buildkit_by_version_and_digest() {
+    for (path, text) in workflows() {
+        assert_eq!(
+            text.matches("docker/setup-buildx-action@").count(),
+            text.matches(&format!("            {BUILDKIT_IMAGE}\n"))
+                .count(),
+            "{}: a setup-buildx runs an unpinned BuildKit",
+            path.display()
+        );
+        assert_eq!(
+            text.matches("image=").count(),
+            text.matches(BUILDKIT_IMAGE).count(),
+            "{}: a BuildKit image other than the pinned one",
+            path.display()
         );
     }
 }

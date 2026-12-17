@@ -197,23 +197,21 @@ async fn an_unknown_or_disabled_account_costs_as_much_as_a_wrong_password() {
         .await
         .unwrap();
     let url = format!("http://{}/api/v1/session", server.running.http_addr());
-    let fastest = |username: &'static str| {
-        let url = &url;
-        async move {
-            let mut best = std::time::Duration::MAX;
-            for _ in 0..3 {
-                let began = std::time::Instant::now();
-                let body = creds(username, "wrong-one");
-                let answer = client().post(url).json(&body).send().await.unwrap();
-                assert_eq!(answer.status().as_u16(), 401);
-                best = best.min(began.elapsed());
-            }
-            best
+    // The three accounts take turns, so a busy machine slows them alike; the fastest answer of
+    // each is the one that shows what the server spent.
+    let names = ["bob", "nobody", "gone"];
+    let mut best = [std::time::Duration::MAX; 3];
+    for _ in 0..3 {
+        for (slot, username) in best.iter_mut().zip(names) {
+            let began = std::time::Instant::now();
+            let body = creds(username, "wrong-one");
+            let answer = client().post(&url).json(&body).send().await.unwrap();
+            assert_eq!(answer.status().as_u16(), 401);
+            *slot = (*slot).min(began.elapsed());
         }
-    };
-    let wrong = fastest("bob").await;
-    for username in ["nobody", "gone"] {
-        let refused = fastest(username).await;
+    }
+    let wrong = best[0];
+    for (username, refused) in names.into_iter().zip(best).skip(1) {
         assert!(
             refused * 2 >= wrong,
             "{username} refused in {refused:?}, a wrong password in {wrong:?}"

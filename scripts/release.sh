@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Release helpers for the release workflow: the version named by a tag, the
-# release manifest, and the draft release notes for the container image.
+# release manifest, the image index push and tags, and the draft release notes.
 set -euo pipefail
 
 readonly IMAGE=ghcr.io/phongguy/potluck
@@ -39,18 +39,127 @@ with open(sys.argv[1], "rb") as f:
   fi
 }
 
+# Refuse anything but a sha256:<64 hex> image digest.
+check_digest() {
+  if [[ ! $1 =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "release.sh: '$1' is not a sha256 image digest" >&2
+    return 1
+  fi
+}
+
 # Write OUT, the release manifest for TAG whose image index is DIGEST. Both are
 # checked before OUT is touched, so a refusal leaves no file behind.
 release_manifest() {
   local tag=$1 digest=$2 out=$3 version
   version=$(tag_version "$tag") || return 1
-  if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    echo "release.sh: '$digest' is not a sha256 image digest" >&2
-    return 1
-  fi
+  check_digest "$digest" || return 1
   jq -n --arg version "$version" --arg image "$IMAGE" --arg digest "$digest" \
     --arg published "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg notes_url "$RELEASES/$tag" \
     '{$version, $image, $digest, $published, $notes_url}' >"$out"
+}
+
+# Print the digest of the manifest REF names (its raw bytes are left in RAW), or
+# nothing when the registry says it is not found. Any other failure fails, so a
+# registry error is never read as a missing tag.
+ref_digest() {
+  local ref=$1 raw=${2:-$WORK/raw}
+  if ! docker buildx imagetools inspect --raw "$ref" >"$raw" 2>"$WORK/err"; then
+    grep -q 'not found' "$WORK/err" && return 0
+    cat "$WORK/err" >&2
+    echo "release.sh: could not read $ref from the registry" >&2
+    return 1
+  fi
+  echo "sha256:$(sha256sum <"$raw" | cut -c1-64)"
+}
+
+# Point IMAGE:TAG at the index DIGEST and read it back, failing unless the
+# registry now names DIGEST there.
+point_tag() {
+  local image=$1 tag=$2 digest=$3 got
+  docker buildx imagetools create -t "$image:$tag" "$image@$digest" >&2 || return 1
+  got=$(ref_digest "$image:$tag") || return 1
+  if [[ $got != "$digest" ]]; then
+    echo "release.sh: $image:$tag names ${got:-nothing} after tagging, not $digest" >&2
+    return 1
+  fi
+}
+
+# Push the annotated index of the per-architecture DIGESTs for TAG to IMAGE by
+# digest only and print that digest. The digest is planned with a dry run first
+# and the pushed bytes must hash to it, so what was planned is what is published.
+push_index() {
+  local image=$1 tag=$2 digest plan want got existing
+  shift 2
+  tag_version "$tag" >/dev/null || return 1
+  for digest; do check_digest "$digest" || return 1; done
+  if [[ -z ${GITHUB_REPOSITORY:-} || -z ${GITHUB_SHA:-} ]]; then
+    echo "release.sh: push-index needs GITHUB_REPOSITORY and GITHUB_SHA" >&2
+    return 1
+  fi
+  # One argument list for the dry run and the push, so the two cannot diverge.
+  local args=(
+    --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+    --annotation "index:org.opencontainers.image.version=$tag"
+    --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA"
+    --annotation "index:org.opencontainers.image.licenses=MIT OR Apache-2.0"
+  )
+  for digest; do args+=("$image@$digest"); done
+  existing=$(ref_digest "$image:$tag") || return 1
+  if [[ -n $existing ]]; then
+    echo "release.sh: $image:$tag already exists at $existing; a pushed version is never replaced" >&2
+    return 1
+  fi
+  # The dry run prints the index plus one newline, which the capture drops.
+  plan=$(docker buildx imagetools create --dry-run "${args[@]}") || return 1
+  want=sha256:$(printf '%s' "$plan" | sha256sum | cut -c1-64)
+  docker buildx imagetools create -t "$image@$want" "${args[@]}" >&2 || return 1
+  got=$(ref_digest "$image@$want") || return 1
+  if [[ $got != "$want" ]]; then
+    echo "release.sh: the pushed index at $image@$want differs from the planned one (registry has ${got:-nothing})" >&2
+    return 1
+  fi
+  echo "$want"
+}
+
+# Tag the signed index DIGEST as IMAGE:TAG, a no-op when the tag already names it
+# and a refusal when it names another. A final vX.Y.Z also moves latest, but
+# only past an older version: a back-port release leaves latest where it is.
+tag_index() {
+  local image=$1 tag=$2 digest=$3 current version
+  tag_version "$tag" >/dev/null || return 1
+  check_digest "$digest" || return 1
+  current=$(ref_digest "$image:$tag") || return 1
+  if [[ $current == "$digest" ]]; then
+    echo "release.sh: $image:$tag already names $digest; left as is" >&2
+  elif [[ -n $current ]]; then
+    echo "release.sh: $image:$tag names $current, not $digest; a version tag never moves" >&2
+    return 1
+  else
+    point_tag "$image" "$tag" "$digest" || return 1
+  fi
+  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+  current=$(ref_digest "$image:latest" "$WORK/latest") || return 1
+  if [[ -z $current ]]; then
+    point_tag "$image" latest "$digest"
+    return
+  fi
+  [[ $current != "$digest" ]] || return 0
+  if ! version=$(jq -er '.annotations["org.opencontainers.image.version"] | strings' "$WORK/latest" 2>/dev/null); then
+    echo "release.sh: $image:latest has no version annotation, so it is left at $current." >&2
+    echo "release.sh: if $tag is the newest release, run 'docker buildx imagetools create -t $image:latest $image@$digest' by hand, then Re-run failed jobs" >&2
+    return 1
+  fi
+  if [[ $version == "$tag" || $(printf '%s\n' "$version" "$tag" | sort -V | tail -n 1) != "$tag" ]]; then
+    echo "release.sh: $image:latest is $version, not older than $tag; left as is" >&2
+    return 0
+  fi
+  point_tag "$image" latest "$digest"
+}
+
+# A scratch directory for registry reads, removed when the script exits.
+workdir() {
+  WORK=$(mktemp -d)
+  trap 'rm -rf "$WORK"' EXIT
 }
 
 # Print the user-facing feat and fix subjects in RANGE, oldest first, as
@@ -170,7 +279,7 @@ NOTES
 }
 
 usage() {
-  echo "usage: release.sh version TAG | check-version TAG [CARGO_TOML] | manifest TAG DIGEST OUT | notes TAG REPO DIGEST OUT" >&2
+  echo "usage: release.sh version TAG | check-version TAG [CARGO_TOML] | manifest TAG DIGEST OUT | push-index IMAGE TAG DIGEST... | tag-index IMAGE TAG DIGEST | notes TAG REPO DIGEST OUT" >&2
   exit 2
 }
 
@@ -187,6 +296,16 @@ main() {
     manifest)
       (($# == 4)) || usage
       release_manifest "$2" "$3" "$4" || exit 1
+      ;;
+    push-index)
+      (($# >= 4)) || usage
+      workdir
+      push_index "${@:2}" || exit 1
+      ;;
+    tag-index)
+      (($# == 4)) || usage
+      workdir
+      tag_index "$2" "$3" "$4" || exit 1
       ;;
     notes)
       (($# == 5)) || usage

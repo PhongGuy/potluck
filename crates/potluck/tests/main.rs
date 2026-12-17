@@ -89,6 +89,7 @@ mod push_relaxations;
 mod rate_limit;
 mod ref_namespaces;
 mod reject_golden;
+mod release_index;
 mod release_notes;
 mod release_workflow;
 mod repos;

@@ -155,34 +155,43 @@ fn a_dry_run_pushes_to_a_pinned_registry_on_the_runner() {
 }
 
 #[test]
-fn merge_tags_the_version_moves_latest_only_on_a_final_release_and_annotates() {
+fn merge_pushes_the_index_by_digest_only_through_the_script() {
     let jobs = release();
     let merge = job(&jobs, "merge");
     for needle in [
-        "imagetools create",
-        "tags=(-t \"$IMAGE:$REF_NAME\")",
-        "if [[ $REF_NAME =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]; then tags+=(-t \"$IMAGE:latest\"); fi",
-        "index:org.opencontainers.image.source=",
-        "digest: ${{ steps.index.outputs.digest }}",
-        // The index digest step fails closed: no empty or malformed digest reaches manifest, sign or draft.
+        "persist-credentials: false",
+        "packages: write",
+        "version: v0.39.1",
         "set -euo pipefail",
-        "jq -re '.digest | select(test(\"^sha256:[0-9a-f]{64}$\"))'",
+        "digest=$(scripts/release.sh push-index \"$IMAGE\" \"$REF_NAME\" \"${sources[@]}\")",
+        "[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]",
+        "echo \"digest=$digest\" >> \"$GITHUB_OUTPUT\"",
+        "digest: ${{ steps.index.outputs.digest }}",
     ] {
         assert!(merge.contains(needle), "merge lacks {needle:?}");
     }
-    for forbidden in ["Healthcheck", "scripts/"] {
+    for forbidden in [
+        ":latest",
+        "$IMAGE:$REF_NAME",
+        "tags=(",
+        "imagetools create",
+        "Healthcheck",
+    ] {
         assert!(
             !merge.contains(forbidden),
-            "merge asserts after tagging: {forbidden:?}"
+            "merge tags or checks after pushing: {forbidden:?}"
         );
     }
 }
 
 #[test]
-fn the_five_jobs_run_in_order_and_sign_is_the_release_job() {
+fn the_six_jobs_run_in_order_and_sign_is_the_release_job() {
     let jobs = release();
     let names: Vec<&str> = jobs.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["build", "merge", "manifest", "sign", "draft"]);
+    assert_eq!(
+        names,
+        ["build", "merge", "manifest", "sign", "tag", "draft"]
+    );
     let sign = job(&jobs, "sign");
     for needle in [
         "needs: [merge, manifest]",
@@ -213,11 +222,57 @@ fn the_five_jobs_run_in_order_and_sign_is_the_release_job() {
 }
 
 #[test]
+fn tag_runs_after_sign_with_only_the_package_token() {
+    let jobs = release();
+    let tag = job(&jobs, "tag");
+    for needle in [
+        "needs: [merge, sign]",
+        "if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}",
+        "persist-credentials: false",
+        "version: v0.39.1",
+        "password: ${{ secrets.GITHUB_TOKEN }}",
+        "REF_NAME: ${{ github.ref_name }}",
+        "DIGEST: ${{ needs.merge.outputs.digest }}",
+        "scripts/release.sh tag-index \"$IMAGE\" \"$REF_NAME\" \"$DIGEST\"",
+    ] {
+        assert!(tag.contains(needle), "tag lacks {needle:?}");
+    }
+    let permissions: Vec<&str> = tag
+        .lines()
+        .skip_while(|l| *l != "    permissions:")
+        .skip(1)
+        .take_while(|l| l.starts_with("      "))
+        .map(|l| l.split('#').next().unwrap().trim())
+        .collect();
+    assert_eq!(permissions, ["contents: read", "packages: write"]);
+    for forbidden in [
+        "environment:",
+        "id-token",
+        "CARGO_PACKAGER_SIGN",
+        "always()",
+    ] {
+        assert!(!tag.contains(forbidden), "tag has {forbidden:?}");
+    }
+    assert!(
+        tag.lines()
+            .filter(|l| l.contains("secrets."))
+            .all(|l| l.contains("secrets.GITHUB_TOKEN")),
+        "tag reads a secret beyond the job token"
+    );
+    let tagging = step(tag, "tag-index");
+    let run = &tagging[tagging.find("run: ").expect("no run")..];
+    assert!(
+        !run.contains("${{"),
+        "the tag step interpolates an expression: {run}"
+    );
+}
+
+#[test]
 fn draft_writes_notes_with_the_script_attaches_the_signed_manifest_and_only_drafts() {
     let jobs = release();
     let draft = job(&jobs, "draft");
     for needle in [
-        "needs: [merge, sign]",
+        "needs: [merge, sign, tag]",
         "if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}",
         "ATTESTED: ${{ needs.sign.outputs.attested }}",
         "fetch-depth: 0",

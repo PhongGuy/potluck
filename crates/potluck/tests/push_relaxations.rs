@@ -246,3 +246,127 @@ async fn a_writer_fast_forward_and_a_refused_force_push_write_no_row() {
     assert!(out.contains("force_push"), "{out}");
     assert!(a.rows_before_sentinel().await.is_empty());
 }
+
+const DB_STRICT: &str = "dbento = 1\n\n[connections.c1]\nengine = \"postgres\"\nhost = \"db1.example.com\"\ndatabase = \"app\"\nuser = \"u1\"\nread_only = true\n\n[connections.c2]\nengine = \"postgres\"\nhost = \"db2.example.com\"\ndatabase = \"app\"\nuser = \"u2\"\nread_only = true\n";
+
+fn db_relaxed(c1: bool, c2: bool) -> String {
+    let mut text = DB_STRICT.to_owned();
+    if c1 {
+        text = text.replacen(
+            "user = \"u1\"\nread_only = true",
+            "user = \"u1\"\nread_only = false",
+            1,
+        );
+    }
+    if c2 {
+        text = text.replacen(
+            "user = \"u2\"\nread_only = true",
+            "user = \"u2\"\nread_only = false",
+            1,
+        );
+    }
+    text
+}
+
+impl Arena {
+    /// A clone of `core/db` at `<home>/<name>` made with `token`.
+    fn clone_db(&self, name: &str, token: &str) -> PathBuf {
+        let url = self.server.git_url("core", "db");
+        ok(git(
+            &self.home,
+            Some(&self.home),
+            Some(token),
+            &["clone", "-q", &url, name],
+        ));
+        self.home.join(name)
+    }
+
+    /// Creates the dbento workspace `core/db`, grants bob write, and has root push DB_STRICT
+    /// to main; returns root's clone.
+    async fn dbento(&self) -> PathBuf {
+        let (status, ws) = call(
+            &self.server.api("/teams/core/workspaces"),
+            Method::POST,
+            Some(&self.root),
+            Some(json!({"slug": "db", "name": "db", "kind": "dbento", "default_branch": "main", "seed": true})),
+        )
+        .await;
+        assert_eq!(status, 201, "{ws}");
+        let (status, _) = call(
+            &self.server.api("/workspaces/core/db/grants/user/bob"),
+            Method::PUT,
+            Some(&self.root),
+            Some(json!({"role": "write"})),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let admin = self.clone_db("root-db", &self.root);
+        std::fs::write(admin.join("dbento.toml"), DB_STRICT).unwrap();
+        ok(self.git(&admin, &self.root, &["commit", "-q", "-am", "strict"]));
+        ok(self.git(&admin, &self.root, &["push", "-q", "origin", "main"]));
+        admin
+    }
+
+    /// Root relaxes c1 on main in `admin` and pushes it.
+    fn admin_relaxes_c1(&self, admin: &Path) {
+        std::fs::write(admin.join("dbento.toml"), db_relaxed(true, false)).unwrap();
+        ok(self.git(admin, &self.root, &["commit", "-q", "-am", "relax c1"]));
+        ok(self.git(admin, &self.root, &["push", "-q", "origin", "main"]));
+    }
+
+    /// Bob's clone with branch `feat` holding one README commit, pushed.
+    fn bobs_feature(&self) -> PathBuf {
+        let work = self.clone_db("bob-db", &self.bob);
+        ok(self.git(&work, &self.bob, &["checkout", "-q", "-b", "feat"]));
+        self.commit(&work, "feat\n", false);
+        ok(self.git(&work, &self.bob, &["push", "-q", "origin", "feat"]));
+        work
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_merging_main_that_holds_an_admin_relaxation_is_accepted() {
+    let a = arena().await;
+    let admin = a.dbento().await;
+    let work = a.bobs_feature();
+    a.admin_relaxes_c1(&admin);
+    ok(a.git(&work, &a.bob, &["fetch", "-q", "origin"]));
+    ok(a.git(&work, &a.bob, &["merge", "-q", "--no-edit", "origin/main"]));
+    ok(a.git(&work, &a.bob, &["push", "-q", "origin", "feat"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_merge_that_adds_its_own_relaxation_is_still_refused() {
+    let a = arena().await;
+    let admin = a.dbento().await;
+    let work = a.bobs_feature();
+    a.admin_relaxes_c1(&admin);
+    ok(a.git(&work, &a.bob, &["fetch", "-q", "origin"]));
+    ok(a.git(
+        &work,
+        &a.bob,
+        &["merge", "-q", "--no-commit", "origin/main"],
+    ));
+    std::fs::write(work.join("dbento.toml"), db_relaxed(true, true)).unwrap();
+    ok(a.git(&work, &a.bob, &["commit", "-q", "-am", "merge main"]));
+    let out = failed(a.git(&work, &a.bob, &["push", "origin", "feat"]));
+    assert!(
+        out.contains(
+            "potluck-reject safety_relaxation refs/heads/feat dbento.toml relax_read_only"
+        ),
+        "{out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_fast_forwarding_a_branch_to_main_is_accepted() {
+    let a = arena().await;
+    let admin = a.dbento().await;
+    let work = a.clone_db("bob-db", &a.bob);
+    ok(a.git(&work, &a.bob, &["checkout", "-q", "-b", "feat"]));
+    ok(a.git(&work, &a.bob, &["push", "-q", "origin", "feat"]));
+    a.admin_relaxes_c1(&admin);
+    ok(a.git(&work, &a.bob, &["fetch", "-q", "origin"]));
+    ok(a.git(&work, &a.bob, &["merge", "-q", "--ff-only", "origin/main"]));
+    ok(a.git(&work, &a.bob, &["push", "-q", "origin", "feat"]));
+}

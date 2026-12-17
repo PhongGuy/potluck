@@ -594,3 +594,35 @@ fn is_ancestor_works_in_a_sha256_repository() {
     assert!(git.is_ancestor(&sha(&base), &sha(&child)).unwrap());
     assert!(!git.is_ancestor(&sha(&child), &sha(&base)).unwrap());
 }
+
+#[test]
+fn branch_tip_names_the_commit_and_none_for_an_absent_or_non_commit_branch() {
+    let s = Scratch::new();
+    s.write("a", b"a\n");
+    let c = s.commit("one");
+    s.publish("main");
+    let git = Git::new(s.isolated_git(), Some(s.bare.clone()));
+    assert_eq!(git.branch_tip("main").unwrap(), Some(sha(&c)));
+    assert_eq!(git.branch_tip("absent").unwrap(), None);
+    // update-ref refuses a non-commit under refs/heads, so the ref file is written directly.
+    let tree = s.bare_git(&["rev-parse", "main^{tree}"]);
+    std::fs::write(s.bare.join("refs/heads/tree"), format!("{}\n", tree.trim())).unwrap();
+    assert_eq!(git.branch_tip("tree").unwrap(), None);
+    std::fs::write(
+        s.bare.join("refs/heads/dangling"),
+        format!("{}\n", "1".repeat(40)),
+    )
+    .unwrap();
+    assert_eq!(git.branch_tip("dangling").unwrap(), None);
+}
+
+#[test]
+fn branch_tip_fails_on_a_broken_git() {
+    let s = Scratch::new();
+    let broken = s.script("broken-git", "echo boom >&2\nexit 128\n");
+    let got = Git::new(broken, Some(s.bare.clone())).branch_tip("main");
+    assert!(matches!(got, Err(GitCmdError::Failed { .. })), "{got:?}");
+    let chatty = s.script("chatty-git", "echo not-a-sha\nexit 0\n");
+    let got = Git::new(chatty, Some(s.bare.clone())).branch_tip("main");
+    assert!(matches!(got, Err(GitCmdError::Output { .. })), "{got:?}");
+}

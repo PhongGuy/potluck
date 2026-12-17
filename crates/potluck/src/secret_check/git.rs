@@ -305,6 +305,47 @@ impl Git {
         self.yes_or_no("show-ref", &args)
     }
 
+    /// `rev-parse --verify --quiet refs/heads/<branch>^{commit}`: the commit the branch names, or
+    /// `None` when the branch is absent, dangling or does not peel to a commit (git exit 1). Any
+    /// other exit, a signal, the run limit or output that is not one object name is an error.
+    pub fn branch_tip(&self, branch: &str) -> Result<Option<Sha>, GitCmdError> {
+        const SUB: &str = "rev-parse";
+        let name = format!("refs/heads/{branch}^{{commit}}");
+        let args = [
+            OsStr::new("--verify"),
+            OsStr::new("--quiet"),
+            OsStr::new(&name),
+        ];
+        // Answered by exit code like `yes_or_no`, but the commit name on stdout is kept.
+        let mut running = self.spawn(SUB, &args, None)?;
+        let mut out = Vec::new();
+        let read = match running.child.stdout.take() {
+            Some(mut stdout) => stdout.read_to_end(&mut out).map(|_| ()),
+            None => Ok(()),
+        };
+        if let Err(source) = read {
+            running.abort();
+            return Err(GitCmdError::Spawn {
+                subcommand: SUB,
+                source,
+            });
+        }
+        let (status, stderr) = running.exit()?;
+        match status.code() {
+            Some(0) => {
+                let line = out.strip_suffix(b"\n").unwrap_or(&out);
+                Sha::parse_bytes(line)
+                    .map(Some)
+                    .map_err(|_| GitCmdError::Output {
+                        subcommand: SUB,
+                        detail: format!("{:?}", String::from_utf8_lossy(&out)),
+                    })
+            }
+            Some(1) => Ok(None),
+            _ => Err(failed(SUB, &stderr)),
+        }
+    }
+
     /// Runs a git that answers by exit code: 0 is yes, 1 is no, and any other exit, a signal or
     /// the run limit is `GitCmdError::Failed`. stdout is drained and dropped.
     fn yes_or_no(&self, subcommand: &'static str, args: &[&OsStr]) -> Result<bool, GitCmdError> {

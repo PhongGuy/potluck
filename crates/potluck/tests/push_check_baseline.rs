@@ -663,6 +663,7 @@ fn an_admin_relaxing_a_branch_or_creating_a_relaxed_one_is_logged() {
         potluck::secret_check::log_accepted_relaxations(
             7,
             "alice",
+            None,
             &rules(Act::Relax),
             Some("main"),
             &created_feat,

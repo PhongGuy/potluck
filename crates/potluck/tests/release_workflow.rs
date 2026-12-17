@@ -555,3 +555,24 @@ fn the_dry_run_input_says_it_publishes_nothing() {
         "{text}"
     );
 }
+
+#[test]
+fn the_readme_and_the_workflow_say_when_tags_appear_and_how_to_resume() {
+    let readme = fs::read_to_string(repo_root().join("README.md")).unwrap();
+    assert!(
+        readme.contains("Tags appear only after a release is approved and signed"),
+        "README does not say when tags appear"
+    );
+    let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
+    let header: String = text
+        .lines()
+        .take_while(|l| l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for needle in ["Re-run failed jobs", "never Re-run all jobs"] {
+        assert!(
+            header.contains(needle),
+            "release.yml header lacks {needle:?}: {header}"
+        );
+    }
+}

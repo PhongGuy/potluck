@@ -1,6 +1,7 @@
 # From a v* tag, six jobs in order: build smoke-tests the image natively on amd64 and arm64,
-# merge pushes the manifest list by digest, manifest and sign sign and attest it, tag names it
-# only after that, and draft drafts a release a human publishes.
+# merge pushes the manifest list by digest, manifest writes the release manifest, sign signs and
+# attests it, tag names it only after that, and draft drafts a release a human publishes.
+# Resume a failed run with Re-run failed jobs, never Re-run all jobs, which would build and push a second image and ask for approval again.
 name: Release
 
 on:
@@ -276,7 +277,7 @@ jobs:
             ${{ runner.temp }}/release/potluck-release.json.sig
 
   # Names the signed index by its version only once the release is approved and signed;
-  # a cancelled, rejected or failed run leaves no tag. Re-running it is safe.
+  # a run that stops before this job leaves no tag. Re-running it is safe.
   tag:
     needs: [merge, sign]
     if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}

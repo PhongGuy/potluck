@@ -394,10 +394,11 @@ impl Git {
         Ok(targets)
     }
 
-    /// `diff-tree -r -m --root -z --stdin` over `commits`: each path a commit adds or changes
-    /// against each of its parents (a root commit's whole tree), statuses `A`, `M`, `T`;
-    /// deletions and mode-160000 entries left out; deduplicated by (path, sha) in first-seen
-    /// order. Empty input yields empty output without running git. Any number of commits.
+    /// `diff-tree -r -c --root -z --stdin` over `commits`: each path a commit's result adds or
+    /// changes against every one of its parents (a plain commit's diff, a root commit's whole
+    /// tree), so a clean merge yields nothing; deletions and mode-160000 entries left out;
+    /// deduplicated by (path, sha) in first-seen order. Empty input yields empty output without
+    /// running git. Any number of commits.
     pub fn changed_entries(&self, commits: &[Sha]) -> Result<Vec<Entry>, GitCmdError> {
         const SUB: &str = "diff-tree";
         if commits.is_empty() {
@@ -417,7 +418,7 @@ impl Git {
         Ok(entries)
     }
 
-    /// `diff-tree -r -m --root -z --stdin` once over every list's commits: per list, exactly what
+    /// `diff-tree -r -c --root -z --stdin` once over every list's commits: per list, exactly what
     /// `changed_entries` returns for that list alone. A commit is fed once and its entries go to
     /// the first list naming it; a header naming no fed commit is `GitCmdError::Output`. All lists
     /// empty runs no git.
@@ -895,7 +896,7 @@ fn first_tokens(subcommand: &'static str, out: &[u8]) -> Result<Vec<Sha>, GitCmd
 }
 
 /// `diff-tree` arguments shared by `changed_entries` and `changed_entries_each`.
-const DIFF_STDIN: [&str; 5] = ["-r", "-m", "--root", "-z", "--stdin"];
+const DIFF_STDIN: [&str; 5] = ["-r", "-c", "--root", "-z", "--stdin"];
 
 /// One record of `diff-tree -r -z --stdin` output, plain or combined, as `diff_records` hands it
 /// on: a commit name, or a path with its result blob.

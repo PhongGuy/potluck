@@ -260,8 +260,8 @@ fn history_corpus(s: &Scratch) -> Vec<RefUpdate> {
 // (the kind's check on an over-cap blob); orphan has `o.t` and `format.t` plain rows.
 const HISTORY: &[&str] = &[
     "refs/heads/main a.t secret_value plain -",
-    "refs/heads/main s.t secret_value plain -",
     "refs/heads/main a.t secret_value plain -",
+    "refs/heads/main s.t secret_value plain -",
     "refs/heads/main README secret_value plain -",
     "refs/heads/main format.t secret_value plain -",
     "refs/heads/nofmt format.t format_unsupported format_unsupported -",
@@ -294,7 +294,7 @@ fn history_merges_roots_and_format_files_are_judged_per_ref() {
     assert_eq!(
         reports(),
         vec![
-            "history: report \"potluck-reject secret_value refs/heads/main a.t plain\\npotluck-reject secret_value refs/heads/main s.t plain\\npotluck-reject secret_value refs/heads/main a.t plain\\npotluck-reject secret_value refs/heads/main README plain\\npotluck-reject secret_value refs/heads/main format.t plain\\npotluck-reject format_unsupported refs/heads/nofmt format.t format_unsupported\\npotluck-reject secret_value refs/heads/dirfmt format.t/inner plain\\npotluck-reject format_unsupported refs/heads/dirfmt format.t format_unsupported\\npotluck-reject secret_value refs/heads/bigfmt format.t plain\\npotluck-reject format_unsupported refs/heads/bigfmt format.t format_unsupported\\npotluck-reject secret_value refs/heads/orphan format.t plain\\npotluck-reject secret_value refs/heads/orphan o.t plain\\npotluck-reject format_unsupported refs/heads/orphan format.t format_unsupported\\n\"",
+            "history: report \"potluck-reject secret_value refs/heads/main a.t plain\\npotluck-reject secret_value refs/heads/main a.t plain\\npotluck-reject secret_value refs/heads/main s.t plain\\npotluck-reject secret_value refs/heads/main README plain\\npotluck-reject secret_value refs/heads/main format.t plain\\npotluck-reject format_unsupported refs/heads/nofmt format.t format_unsupported\\npotluck-reject secret_value refs/heads/dirfmt format.t/inner plain\\npotluck-reject format_unsupported refs/heads/dirfmt format.t format_unsupported\\npotluck-reject secret_value refs/heads/bigfmt format.t plain\\npotluck-reject format_unsupported refs/heads/bigfmt format.t format_unsupported\\npotluck-reject secret_value refs/heads/orphan format.t plain\\npotluck-reject secret_value refs/heads/orphan o.t plain\\npotluck-reject format_unsupported refs/heads/orphan format.t format_unsupported\\n\"",
             "format only: report \"potluck-reject format_unsupported refs/heads/nofmt format.t format_unsupported\\npotluck-reject format_unsupported refs/heads/dirfmt format.t format_unsupported\\npotluck-reject format_unsupported refs/heads/bigfmt format.t format_unsupported\\npotluck-reject format_unsupported refs/heads/orphan format.t format_unsupported\\n\"",
         ]
     );

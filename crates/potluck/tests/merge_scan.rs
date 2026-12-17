@@ -1,6 +1,9 @@
 //! A merge commit is judged on what its result differs from every parent in.
 
-use potluck::secret_check::git::{Entry, Git, GitCmdError, Sha};
+use std::os::unix::fs::PermissionsExt;
+
+use potluck::secret_check::git::{Entry, Git, GitCmdError, RefUpdate, Sha};
+use potluck::secret_check::scan::{HookEnv, Rejection, scan};
 
 use crate::common::scratch::Scratch;
 
@@ -10,6 +13,39 @@ const B2: &str = "2222222222222222222222222222222222222222";
 const B3: &str = "3333333333333333333333333333333333333333";
 const B4: &str = "4444444444444444444444444444444444444444";
 const C1: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const AWS: &[u8] = include_bytes!("fixtures/secret-check/bad/aws-access-key.txt");
+
+fn git_for(s: &Scratch) -> Git {
+    Git::new(s.isolated_git(), Some(s.bare.clone()))
+}
+
+fn moved(old: &str, new: &str, name: &str) -> RefUpdate {
+    RefUpdate::parse_line(format!("{old} {new} {name}").as_bytes()).unwrap()
+}
+
+/// `"<ref> <path> <code> <rule>"` per rejection, sorted.
+fn rows(r: &[Rejection]) -> Vec<String> {
+    let mut v: Vec<String> = r
+        .iter()
+        .map(|x| {
+            format!(
+                "{} {} {} {}",
+                String::from_utf8_lossy(x.ref_name()),
+                String::from_utf8_lossy(x.path()),
+                x.finding().code().as_str(),
+                x.finding().rule()
+            )
+        })
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// The generic rules alone, as a writer.
+fn generic(s: &Scratch, update: RefUpdate) -> Vec<String> {
+    let env = HookEnv::new(None, false, None);
+    rows(&scan(&env, &[update], &git_for(s)).unwrap())
+}
 
 fn sha(s: &str) -> Sha {
     Sha::parse(s).unwrap()
@@ -158,4 +194,61 @@ fn a_combined_record_routes_to_the_list_of_the_commit_before_it() {
         .unwrap();
     assert_eq!(pairs(&each[0]), [("first.txt".to_owned(), B1.to_owned())]);
     assert_eq!(pairs(&each[1]), [("second.txt".to_owned(), B3.to_owned())]);
+}
+
+#[test]
+fn a_merge_that_brings_in_an_admitted_file_is_accepted() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    s.commit("seed");
+    s.publish("main");
+    s.branch("feat");
+    s.write("feat.txt", b"f\n");
+    let old = s.commit("feat work");
+    s.publish("feat");
+    s.checkout("main");
+    s.write(".env", b"KEY=fixture\n");
+    s.write("creds.txt", AWS);
+    s.commit("admitted under an override");
+    s.publish("main");
+    s.checkout("feat");
+    s.merge("main");
+    let tip = s.stage("feat");
+    assert_eq!(
+        generic(&s, moved(&old, &tip, "refs/heads/feat")),
+        Vec::<String>::new(),
+        "the merge changes nothing against main, which already holds both files"
+    );
+}
+
+/// Seed (README, format.t "1", a.t "x") published as main; feat adds feat.txt, main adds
+/// main.txt; both unpublished. Leaves the work tree on main, the merge of feat staged.
+fn merge_in_progress(s: &Scratch) -> String {
+    s.write("README", b"seed\n");
+    s.write("format.t", b"1\n");
+    s.write("a.t", b"x\n");
+    let seed = s.commit("seed");
+    s.publish("main");
+    s.branch("feat");
+    s.write("feat.txt", b"f\n");
+    s.commit("feat");
+    s.checkout("main");
+    s.write("main.txt", b"m\n");
+    s.commit("main");
+    s.merge_no_commit("feat");
+    seed
+}
+
+#[test]
+fn a_mode_only_change_in_a_merge_is_listed() {
+    let s = Scratch::new();
+    merge_in_progress(&s);
+    let readme = s.work.join("README");
+    std::fs::set_permissions(&readme, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tip = s.stage_commit("merge and chmod");
+    let listed = git_for(&s).changed_entries(&[sha(&tip)]).unwrap();
+    assert_eq!(
+        pairs(&listed),
+        [("README".to_owned(), s.blob(&tip, "README"))]
+    );
 }

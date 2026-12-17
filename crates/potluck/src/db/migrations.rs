@@ -13,6 +13,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0005_kind_shape.sql"),
     include_str!("migrations/0006_lookup_indexes.sql"),
     include_str!("migrations/0007_override_claims.sql"),
+    include_str!("migrations/0008_token_origin.sql"),
 ];
 
 /// Applies the migrations past `PRAGMA user_version` in one transaction and sets
@@ -132,7 +133,7 @@ mod tests {
                 err,
                 DbError::SchemaTooNew {
                     found: 99,
-                    supported: 7
+                    supported: 8
                 }
             ),
             "got {err:?}"
@@ -144,7 +145,7 @@ mod tests {
         let mut c = conn();
         assert_eq!(
             migrate_with(&mut c, MIGRATIONS).unwrap(),
-            7,
+            8,
             "every shipped step applies cleanly"
         );
     }
@@ -163,7 +164,7 @@ mod tests {
                  (1, 'user', 7, 'admin'), (1, 'team', 7, 'admin');",
         )
         .unwrap();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 7);
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 8);
         let mut stmt = c
             .prepare("SELECT subject_kind, subject_id FROM grants ORDER BY 1, 2")
             .unwrap();
@@ -182,7 +183,7 @@ mod tests {
     #[test]
     fn version_3_adds_the_audit_table_with_its_actor_check() {
         let mut c = conn();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 7);
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 8);
         c.execute(
             "INSERT INTO audit (at, action, actor_kind) VALUES ('2026-01-01T00:00:00Z', 'x.y', 'system')",
             [],
@@ -379,7 +380,7 @@ mod tests {
                  VALUES (5, 1, 1, 'import', 'system', '2026-01-01T00:00:00Z');",
         )
         .unwrap();
-        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 7);
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 8);
         let claimed: Option<String> = c
             .query_row("SELECT claimed_at FROM overrides WHERE id = 5", [], |r| {
                 r.get(0)
@@ -394,6 +395,99 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn version_8_reads_each_tokens_origin_off_its_creation_row() {
+        let mut c = conn();
+        migrate_with(&mut c, &MIGRATIONS[..7]).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO users (id, username, display_name, created_at) VALUES (1, 'bob', 'Bob', '2026-01-01T00:00:00Z');
+             INSERT INTO tokens (id, user_id, name, prefix, digest, created_at) VALUES
+                 (1, 1, 'cli', 'plk_a', x'01', '2026-03-01T10:00:00Z'),
+                 (2, 1, 'laptop', 'plk_b', x'02', '2026-03-01T10:00:00Z'),
+                 (3, 1, 'sso', 'plk_c', x'03', '2026-03-01T10:00:00Z'),
+                 (4, 1, 'ci', 'plk_d', x'04', '2026-03-02T09:00:00Z'),
+                 (5, 1, 'renamed', 'plk_e', x'05', '2026-03-01T10:00:00Z'),
+                 (6, 1, 'late', 'plk_f', x'06', '2026-03-01T10:00:00Z'),
+                 (7, 1, 'early', 'plk_g', x'07', '2026-03-01T10:00:00Z'),
+                 (8, 1, 'orphan', 'plk_h', x'08', '2026-03-01T10:00:00Z'),
+                 (9, 1, 'edge', 'plk_i', x'09', '2026-03-01T10:00:00Z'),
+                 (10, 1, 'swap', 'plk_j', x'0a', '2026-03-02T09:00:00Z'),
+                 (11, 1, 'badstamp', 'plk_l', x'0c', 'bad'),
+                 (12, 1, 'badrow', 'plk_m', x'0d', '2026-03-01T10:00:00Z');
+             INSERT INTO audit (at, action, actor_kind, target_kind, target_id, target_name, detail) VALUES
+                 ('2026-03-01T10:00:00Z', 'token.create', 'system', 'token', 1, 'cli', '{"user":"bob"}'),
+                 ('2026-03-01T10:00:01Z', 'session.create', 'user', 'token', 2, 'laptop', NULL),
+                 ('2026-03-01T10:00:00Z', 'session.create', 'user', 'token', 3, 'sso', '{"method":"oidc"}'),
+                 ('2026-03-02T09:00:00Z', 'session.create', 'user', 'token', 4, 'ci', NULL),
+                 ('2026-03-02T09:00:00Z', 'token.revoke', 'user', 'token', 4, 'ci', '{"user":"bob"}'),
+                 ('2026-03-02T09:00:00Z', 'token.create', 'user', 'token', 4, 'ci', '{"user":"bob"}'),
+                 ('2026-03-01T10:00:00Z', 'token.create', 'system', 'token', 5, 'other', '{"user":"bob"}'),
+                 ('2026-03-01T10:01:01Z', 'token.create', 'system', 'token', 6, 'late', '{"user":"bob"}'),
+                 ('2026-03-01T09:59:59Z', 'token.create', 'system', 'token', 7, 'early', '{"user":"bob"}'),
+                 ('2026-03-01T10:01:00Z', 'token.create', 'system', 'token', 9, 'edge', '{"user":"bob"}'),
+                 ('2026-03-02T09:00:00Z', 'token.create', 'system', 'token', 10, 'swap', '{"user":"bob"}'),
+                 ('2026-03-02T09:00:00Z', 'session.create', 'user', 'token', 10, 'swap', NULL),
+                 ('2026-03-01T10:00:00Z', 'token.create', 'system', 'token', 11, 'badstamp', '{"user":"bob"}'),
+                 ('bad', 'token.create', 'system', 'token', 12, 'badrow', '{"user":"bob"}');"#,
+        )
+        .unwrap();
+        assert_eq!(migrate_with(&mut c, MIGRATIONS).unwrap(), 8);
+        let backfill_index: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name = 'audit_target_backfill'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            backfill_index, 0,
+            "the backfill index does not outlive the step"
+        );
+        let mut stmt = c
+            .prepare("SELECT id, origin FROM tokens ORDER BY id")
+            .unwrap();
+        let origins: Vec<(i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let expected: [(i64, String); 12] = [
+            (1, "api"),      // token.create
+            (2, "session"),  // session.create without detail, 1 s after
+            (3, "oidc"),     // session.create with a method
+            (4, "api"),      // reused id: the latest creation row wins
+            (5, "unknown"),  // the row names another token
+            (6, "unknown"),  // 61 s after created_at
+            (7, "unknown"),  // before created_at
+            (8, "unknown"),  // no row at all
+            (9, "api"),      // exactly 60 s after is inside the window
+            (10, "session"), // same second: the higher audit id wins, not the action
+            (11, "unknown"), // unparseable created_at
+            (12, "unknown"), // unparseable audit stamp
+        ]
+        .map(|(id, o)| (id, o.to_owned()));
+        assert_eq!(origins, expected);
+        c.execute(
+            "INSERT INTO tokens (user_id, name, prefix, digest, created_at) \
+             VALUES (1, 'new', 'plk_k', x'0b', '2026-03-03T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let fresh: String = c
+            .query_row("SELECT origin FROM tokens WHERE name = 'new'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            fresh, "unknown",
+            "an insert without origin defaults to unknown"
+        );
+        let err = c
+            .execute("UPDATE tokens SET origin = 'bogus' WHERE id = 1", [])
+            .unwrap_err();
+        assert!(err.to_string().contains("CHECK"), "{err}");
     }
 
     #[test]

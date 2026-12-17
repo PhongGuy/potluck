@@ -175,6 +175,9 @@ pub(super) async fn patch(
     }
 
     let mut patch = UserPatch::default();
+    if let Some(caller) = caller {
+        patch = patch.keep_token(caller.token_id());
+    }
     if let Some(password) = password {
         // Changing one's own password proves the current one, rate limited like a sign-in.
         if is_self {
@@ -218,20 +221,25 @@ pub(super) async fn patch(
         patch = patch.disabled(yes);
     }
     let ctx = audit::ctx(&auth, ip);
-    let Some(user) = state.db().update_user(&username, patch, &ctx).await? else {
+    let Some(patched) = state.db().patch_user(&username, patch, &ctx).await? else {
         return Err(ApiError::not_found("no such user").into());
     };
+    // The ended sign-ins are already gone from the database, so their open streams follow.
+    for &id in patched.ended_tokens() {
+        state.notices().close_token(id);
+    }
+    let user = patched.user();
     if disabled == Some(true) {
         state.notices().close_user(user.id());
     }
     // The implicit admin role was never a grant row, so streams that relied on it close.
     // The patch is committed either way; a failed reap is logged rather than answered as 500.
     if server_admin == Some(false)
-        && let Err(err) = events::reap_unreadable(&state, std::slice::from_ref(&user)).await
+        && let Err(err) = events::reap_unreadable(&state, std::slice::from_ref(user)).await
     {
         tracing::error!(user = user.id(), error = ?err, "closing streams after an admin drop failed");
     }
-    Ok(Json(UserJson::from(&user)))
+    Ok(Json(UserJson::from(user)))
 }
 
 /// The `PUT /users/{username}/oidc` body.

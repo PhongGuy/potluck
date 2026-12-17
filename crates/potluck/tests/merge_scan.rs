@@ -336,3 +336,97 @@ fn a_mode_only_change_in_a_merge_is_listed() {
         [("README".to_owned(), s.blob(&tip, "README"))]
     );
 }
+
+#[test]
+fn a_parents_env_blob_copied_to_a_new_path_in_a_merge_is_refused() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    s.commit("seed");
+    s.publish("main");
+    s.branch("feat");
+    s.write("feat.txt", b"f\n");
+    let old = s.commit("feat work");
+    s.publish("feat");
+    s.checkout("main");
+    s.write(".env", b"KEY=fixture\n");
+    s.commit("admitted under an override");
+    s.publish("main");
+    s.checkout("feat");
+    s.merge_no_commit("main");
+    s.write("config/.env", b"KEY=fixture\n");
+    s.commit("merge and copy");
+    let tip = s.stage("feat");
+    assert_eq!(
+        generic(&s, moved(&old, &tip, "refs/heads/feat")),
+        ["refs/heads/feat config/.env secret_env_file env_file"]
+    );
+}
+
+#[test]
+fn a_merge_of_two_new_roots_scans_both_roots() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    s.commit("seed");
+    s.publish("main");
+    s.git(Some(&s.work), &["checkout", "-q", "--orphan", "r1"]);
+    s.git(Some(&s.work), &["rm", "-rfq", "."]);
+    s.write(".env", b"KEY=fixture\n");
+    s.commit("first root");
+    s.git(Some(&s.work), &["checkout", "-q", "--orphan", "r2"]);
+    s.git(Some(&s.work), &["rm", "-rfq", "."]);
+    s.write("creds.txt", AWS);
+    s.commit("second root");
+    s.git(
+        Some(&s.work),
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "--allow-unrelated-histories",
+            "-m",
+            "join",
+            "r1",
+        ],
+    );
+    let tip = s.stage("r2");
+    assert_eq!(
+        generic(&s, moved(ZERO, &tip, "refs/heads/joined")),
+        [
+            "refs/heads/joined .env secret_env_file env_file",
+            "refs/heads/joined creds.txt secret_pattern aws",
+        ]
+    );
+}
+
+#[test]
+fn a_criss_cross_merge_with_a_secret_on_one_side_is_refused() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    s.commit("seed");
+    s.publish("main");
+    s.branch("b1");
+    s.write("x.txt", b"x\n");
+    let x = s.commit("x");
+    s.checkout("main");
+    s.branch("b2");
+    s.write("creds.txt", AWS);
+    let y = s.commit("secret");
+    s.checkout("b1");
+    s.merge(&y);
+    s.checkout("b2");
+    s.merge(&x);
+    s.checkout("b1");
+    s.merge("b2");
+    let tip = s.stage("b1");
+    assert_eq!(
+        s.work_git(&["merge-base", "--all", "b1~1", "b2"])
+            .lines()
+            .count(),
+        2,
+        "the last merge is a criss-cross"
+    );
+    assert_eq!(
+        generic(&s, moved(ZERO, &tip, "refs/heads/b1")),
+        ["refs/heads/b1 creds.txt secret_pattern aws"]
+    );
+}

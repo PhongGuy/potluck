@@ -4,6 +4,8 @@ use std::fs;
 
 use crate::common::{jobs, repo_root};
 
+const REGISTRY_IMAGE: &str = "docker.io/library/registry:3.1.4@sha256:41d26afe8fcc6a4207477775043700b6a3af939268b9d5b44b8af9bd6aeef2c0";
+
 pub fn release() -> Vec<(String, String)> {
     jobs(&fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap())
 }
@@ -64,18 +66,92 @@ fn build_runs_natively_on_both_architectures_smokes_and_pushes_by_digest() {
     for needle in [
         "runner: ubuntu-26.04 }",
         "runner: ubuntu-26.04-arm }",
-        "scripts/container-smoke.sh smoke",
-        "push-by-digest=true",
+        "name=${{ steps.meta.outputs.registry }},push-by-digest=true",
         "sbom: true",
         "provenance: mode=max",
         "packages: write",
         "if-no-files-found: error",
-        "docker pull --platform \"linux/$ARCH\" \"$IMAGE@$DIGEST\"",
+        "docker pull --platform \"linux/$ARCH\" \"$REG@$DIGEST\"",
+        "docker image inspect \"$REG@$DIGEST\"",
+        "ENGINE=docker IMAGE=\"$REG@$DIGEST\" scripts/container-smoke.sh smoke",
         ".Config.Healthcheck.Test",
         ".Config.User == \"65532:65532\"",
     ] {
         assert!(build.contains(needle), "build lacks {needle:?}");
     }
+}
+
+#[test]
+fn build_builds_once_and_smoke_tests_the_image_it_pushed() {
+    let jobs = release();
+    let build = job(&jobs, "build");
+    assert_eq!(
+        build.matches("docker/build-push-action@").count(),
+        1,
+        "build builds twice"
+    );
+    assert!(!build.contains("load: true"), "build loads a local copy");
+    let push = step(build, "docker/build-push-action@");
+    assert!(push.contains("id: push\n"), "{push}");
+    assert!(!push.contains("if:"), "the build is conditional: {push}");
+    let smoke = step(build, "scripts/container-smoke.sh smoke");
+    for needle in [
+        "DIGEST: ${{ steps.push.outputs.digest }}",
+        "REG: ${{ steps.meta.outputs.registry }}",
+        "ARCH: ${{ matrix.arch }}",
+    ] {
+        assert!(
+            smoke.contains(needle),
+            "the smoke step lacks {needle:?}: {smoke}"
+        );
+    }
+    assert!(
+        !smoke.contains("if:"),
+        "the smoke test is conditional: {smoke}"
+    );
+    let run = &smoke[smoke.find("run: |").expect("no run block")..];
+    assert!(
+        !run.contains("${{"),
+        "the smoke step interpolates an expression: {run}"
+    );
+    assert!(run.find("docker pull").unwrap() < run.find("container-smoke.sh").unwrap());
+    assert!(build.find("id: push").unwrap() < build.find("container-smoke.sh smoke").unwrap());
+    assert!(step(build, "actions/upload-artifact@").contains("if: env.PUBLISH == 'true'"));
+}
+
+#[test]
+fn a_dry_run_pushes_to_a_pinned_registry_on_the_runner() {
+    let jobs = release();
+    let build = job(&jobs, "build");
+    let meta = step(build, "id: meta");
+    for needle in [
+        "if [[ $PUBLISH == true ]]; then reg=$IMAGE; else reg=localhost:5000/potluck; fi",
+        "echo \"registry=$reg\" >> \"$GITHUB_OUTPUT\"",
+    ] {
+        assert!(meta.contains(needle), "meta lacks {needle:?}: {meta}");
+    }
+    let registry = step(build, REGISTRY_IMAGE);
+    assert!(registry.contains("if: env.PUBLISH != 'true'"), "{registry}");
+    assert!(registry.contains("-p 127.0.0.1:5000:5000"), "{registry}");
+    assert!(
+        registry.contains("curl -fsS http://localhost:5000/v2/"),
+        "no wait for the registry: {registry}"
+    );
+    let buildx = step(build, "docker/setup-buildx-action@");
+    for needle in [
+        "version: v0.39.1",
+        "cache-binary: false",
+        "driver-opts: network=host",
+        "[registry.\"localhost:5000\"]",
+        "http = true",
+    ] {
+        assert!(
+            buildx.contains(needle),
+            "setup-buildx lacks {needle:?}: {buildx}"
+        );
+    }
+    assert!(step(build, "docker/login-action@").contains("if: env.PUBLISH == 'true'"));
+    assert!(build.find(REGISTRY_IMAGE).unwrap() < build.find("id: push").unwrap());
 }
 
 #[test]
@@ -417,12 +493,10 @@ fn the_manifest_artifacts_expire_after_a_day() {
 }
 
 #[test]
-fn the_dry_run_input_says_it_skips_signing() {
+fn the_dry_run_input_says_it_publishes_nothing() {
     let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
     assert!(
-        text.contains(
-            "description: Build and smoke-test only; push, sign, attest and draft nothing\n"
-        ),
+        text.contains("description: Build, push to a registry on the runner and smoke-test only; publish, sign, attest and draft nothing\n"),
         "{text}"
     );
 }

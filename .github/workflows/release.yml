@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Build and smoke-test only; push, sign, attest and draft nothing
+        description: Build, push to a registry on the runner and smoke-test only; publish, sign, attest and draft nothing
         type: boolean
         default: true
 
@@ -44,44 +44,46 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # One builder config on publishing and dry runs alike; the dry run's registry speaks plain HTTP.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           cache-binary: false
           version: v0.39.1
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."localhost:5000"]
+              http = true
       # A publishing run refuses a malformed tag, or one that differs from the workspace version,
-      # here, before it logs in or pushes anything.
+      # here, before it logs in or pushes anything. A dry run pushes to a registry on the runner.
       - id: meta
         env:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [[ $PUBLISH == true ]]; then scripts/release.sh version "$REF_NAME" > /dev/null; fi
           if [[ $PUBLISH == true ]]; then scripts/release.sh check-version "$REF_NAME"; fi
+          if [[ $PUBLISH == true ]]; then reg=$IMAGE; else reg=localhost:5000/potluck; fi
+          echo "registry=$reg" >> "$GITHUB_OUTPUT"
           echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           echo "version=$REF_NAME" >> "$GITHUB_OUTPUT"
-      # Loaded into the local daemon for the smoke test; attestations need the registry exporter.
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Containerfile
-          load: true
-          provenance: false
-          sbom: false
-          tags: localhost/potluck:smoke
-          build-args: |
-            VERSION=${{ steps.meta.outputs.version }}
-            REVISION=${{ github.sha }}
-            CREATED=${{ steps.meta.outputs.created }}
-      - name: Smoke test
-        run: ENGINE=docker IMAGE=localhost/potluck:smoke scripts/container-smoke.sh smoke
+      - name: Start a registry on the runner
+        if: env.PUBLISH != 'true'
+        run: |
+          docker run -d --rm --name potluck-registry -p 127.0.0.1:5000:5000 \
+            docker.io/library/registry:3.1.4@sha256:41d26afe8fcc6a4207477775043700b6a3af939268b9d5b44b8af9bd6aeef2c0
+          for _ in $(seq 30); do
+            if curl -fsS http://localhost:5000/v2/ > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          echo "::error::the registry on the runner never answered"
+          exit 1
       - if: env.PUBLISH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # The same layers as the smoke build, exported with SBOM and provenance, pushed by digest only.
-      - if: env.PUBLISH == 'true'
-        id: push
+      # Built once, with SBOM and provenance, and pushed by digest only; the smoke test pulls it back.
+      - id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -89,22 +91,28 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           provenance: mode=max
           sbom: true
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ steps.meta.outputs.registry }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
             REVISION=${{ github.sha }}
             CREATED=${{ steps.meta.outputs.created }}
-      # Checks the pushed image before any tag can point at it: health check, user and platform.
-      - if: env.PUBLISH == 'true'
+      # Checks the pushed bytes before any tag can point at them: health check, user, platform, smoke.
+      - name: Smoke test the pushed image
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
+          REG: ${{ steps.meta.outputs.registry }}
           ARCH: ${{ matrix.arch }}
         run: |
-          docker pull --platform "linux/$ARCH" "$IMAGE@$DIGEST"
-          docker image inspect "$IMAGE@$DIGEST" | jq -e --arg arch "$ARCH" '.[0]
+          docker pull --platform "linux/$ARCH" "$REG@$DIGEST"
+          docker image inspect "$REG@$DIGEST" | jq -e --arg arch "$ARCH" '.[0]
             | (.Config.Healthcheck.Test | index("health-check")) != null
               and .Config.User == "65532:65532"
               and .Os == "linux" and .Architecture == $arch'
+          ENGINE=docker IMAGE="$REG@$DIGEST" scripts/container-smoke.sh smoke
+      - if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
           mkdir -p "$RUNNER_TEMP/digests"
           touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
       - if: env.PUBLISH == 'true'

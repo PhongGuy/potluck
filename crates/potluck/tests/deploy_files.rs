@@ -466,6 +466,40 @@ fn containerfile() -> String {
     fs::read_to_string(repo_root().join("Containerfile")).unwrap()
 }
 
+/// A rebuilt upstream tag must not change a release without a change here, and Dependabot
+/// keeps the digests current.
+#[test]
+fn every_base_image_is_pinned_by_tag_and_index_digest() {
+    let text = containerfile();
+    let froms: Vec<&str> = text.lines().filter(|l| l.starts_with("FROM ")).collect();
+    assert_eq!(froms.len(), 2, "{froms:?}");
+    for line in froms {
+        let image = line.split_whitespace().nth(1).unwrap();
+        let (named, digest) = image
+            .split_once("@sha256:")
+            .unwrap_or_else(|| panic!("not pinned by digest: {line}"));
+        assert!(
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "not a sha256 digest: {line}"
+        );
+        let (_, tag) = named
+            .rsplit_once(':')
+            .unwrap_or_else(|| panic!("no tag beside the digest: {line}"));
+        assert!(
+            !tag.is_empty() && !tag.contains('/'),
+            "no tag beside the digest: {line}"
+        );
+    }
+    let dependabot = fs::read_to_string(repo_root().join(".github/dependabot.yml")).unwrap();
+    assert!(
+        dependabot.contains("package-ecosystem: \"docker\""),
+        "{dependabot}"
+    );
+}
+
 /// tini is PID 1 and reaps orphans for every way of running the image, so the deploy files
 /// add no second init of their own.
 #[test]

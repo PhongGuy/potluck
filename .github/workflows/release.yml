@@ -72,7 +72,7 @@ jobs:
           docker run -d --rm --name potluck-registry -p 127.0.0.1:5000:5000 \
             docker.io/library/registry:3.1.4@sha256:41d26afe8fcc6a4207477775043700b6a3af939268b9d5b44b8af9bd6aeef2c0
           for _ in $(seq 30); do
-            if curl -fsS http://localhost:5000/v2/ > /dev/null; then exit 0; fi
+            if curl -fsS http://localhost:5000/v2/ > /dev/null 2>&1; then exit 0; fi
             sleep 1
           done
           echo "::error::the registry on the runner never answered"

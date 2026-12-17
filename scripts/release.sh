@@ -59,12 +59,12 @@ release_manifest() {
 }
 
 # Print the digest of the manifest REF names (its raw bytes are left in RAW), or
-# nothing when the registry says it is not found. Any other failure fails, so a
-# registry error is never read as a missing tag.
+# nothing when the registry says REF itself is not found. Any other failure fails,
+# so a registry error or a missing blob is never read as a missing tag.
 ref_digest() {
   local ref=$1 raw=${2:-$WORK/raw}
   if ! docker buildx imagetools inspect --raw "$ref" >"$raw" 2>"$WORK/err"; then
-    grep -q 'not found' "$WORK/err" && return 0
+    grep -qF "$ref: not found" "$WORK/err" && return 0
     cat "$WORK/err" >&2
     echo "release.sh: could not read $ref from the registry" >&2
     return 1

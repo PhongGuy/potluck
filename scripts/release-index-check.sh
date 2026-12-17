@@ -109,4 +109,9 @@ expect_tags '["latest","v1.2.2","v1.2.3"]' "tag-index v1.2.2"
 expect_digest "$REPO:v1.2.2" "$older" "tag-index v1.2.2"
 expect_digest "$REPO:latest" "$index" "a back-port tag-index v1.2.2"
 
+newer=$("$release" push-index "$REPO" v1.2.4 "$amd64" "$arm64") || fail "push-index v1.2.4 failed"
+"$release" tag-index "$REPO" v1.2.4 "$newer" || fail "tag-index v1.2.4 failed"
+expect_tags '["latest","v1.2.2","v1.2.3","v1.2.4"]' "tag-index v1.2.4"
+expect_digest "$REPO:latest" "$newer" "a newer tag-index v1.2.4"
+
 echo "release-index-check: ok"

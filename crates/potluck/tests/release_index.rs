@@ -24,6 +24,7 @@ case ${3:-} in
     [[ ${4:-} == --raw ]] || { echo "stub: inspect without --raw" >&2; exit 99; }
     ref=$5
     if [[ -n ${STUB_INSPECT_FAIL:-} ]]; then echo "ERROR: dial tcp: connection refused" >&2; exit 1; fi
+    if [[ -n ${STUB_INSPECT_OTHER_NOT_FOUND:-} ]]; then echo "ERROR: blob sha256:abc: not found" >&2; exit 1; fi
     if [[ $ref == *@sha256:* ]]; then
       hex=${ref##*@sha256:}
     else
@@ -105,7 +106,8 @@ impl Registry {
             .env("GITHUB_REPOSITORY", "PhongGuy/potluck")
             .env("GITHUB_SHA", "0123abc")
             .env_remove("STUB_DRIFT")
-            .env_remove("STUB_INSPECT_FAIL");
+            .env_remove("STUB_INSPECT_FAIL")
+            .env_remove("STUB_INSPECT_OTHER_NOT_FOUND");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -383,6 +385,26 @@ fn tag_index_treats_a_registry_error_as_a_failure_not_a_missing_tag() {
     );
     assert!(
         !r.release(&["push-index", IMAGE, "v1.2.4", AMD64, ARM64], &fail)
+            .status
+            .success()
+    );
+    assert!(!r.calls().contains(" create "), "{}", r.calls());
+    assert!(r.tags().is_empty(), "{:?}", r.tags());
+}
+
+#[test]
+fn tag_index_treats_not_found_about_another_object_as_a_failure() {
+    let r = Registry::new();
+    let digest = r.push("v1.2.3");
+    r.clear_calls();
+    let other = [("STUB_INSPECT_OTHER_NOT_FOUND", "1")];
+    assert!(
+        !r.release(&["tag-index", IMAGE, "v1.2.3", &digest], &other)
+            .status
+            .success()
+    );
+    assert!(
+        !r.release(&["push-index", IMAGE, "v1.2.4", AMD64, ARM64], &other)
             .status
             .success()
     );

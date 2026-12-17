@@ -3,9 +3,10 @@
 use std::os::unix::fs::PermissionsExt;
 
 use potluck::secret_check::git::{Entry, Git, GitCmdError, RefUpdate, Sha};
-use potluck::secret_check::scan::{HookEnv, Rejection, scan};
+use potluck::secret_check::scan::{HookEnv, Rejection, scan, scan_with};
 
 use crate::common::scratch::Scratch;
+use crate::test_rules::{Act, rules};
 
 const ZERO: &str = "0000000000000000000000000000000000000000";
 const B1: &str = "1111111111111111111111111111111111111111";
@@ -45,6 +46,89 @@ fn rows(r: &[Rejection]) -> Vec<String> {
 fn generic(s: &Scratch, update: RefUpdate) -> Vec<String> {
     let env = HookEnv::new(None, false, None);
     rows(&scan(&env, &[update], &git_for(s)).unwrap())
+}
+
+/// The test kind, whose `Act::Plain` reports every `.t` file it is shown, as a writer.
+fn with_kind(s: &Scratch, update: RefUpdate) -> Vec<String> {
+    let env = HookEnv::new(Some("test"), false, None);
+    let rules = rules(Act::Plain);
+    rows(&scan_with(&env, Some(&rules), &[update], &git_for(s)).unwrap())
+}
+
+#[test]
+fn an_evil_merge_that_adds_an_env_file_is_refused() {
+    let s = Scratch::new();
+    let seed = merge_in_progress(&s);
+    s.write(".env", b"KEY=fixture\n");
+    let tip = s.stage_commit("evil merge");
+    assert_eq!(
+        generic(&s, moved(&seed, &tip, "refs/heads/main")),
+        ["refs/heads/main .env secret_env_file env_file"]
+    );
+}
+
+#[test]
+fn an_evil_merge_that_changes_a_kind_file_is_refused() {
+    let s = Scratch::new();
+    let seed = merge_in_progress(&s);
+    s.write("a.t", b"neither parent\n");
+    let tip = s.stage_commit("evil merge");
+    assert!(
+        with_kind(&s, moved(&seed, &tip, "refs/heads/main"))
+            .contains(&"refs/heads/main a.t secret_value plain".to_owned())
+    );
+}
+
+#[test]
+fn a_merge_taking_an_env_file_from_an_unpublished_parent_is_refused() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    let seed = s.commit("seed");
+    s.publish("main");
+    s.branch("feat");
+    s.write(".env", b"KEY=fixture\n");
+    s.commit("feat adds env");
+    s.checkout("main");
+    s.write("main.txt", b"m\n");
+    s.commit("main");
+    s.merge("feat");
+    let tip = s.stage("main");
+    assert_eq!(
+        generic(&s, moved(&seed, &tip, "refs/heads/main")),
+        ["refs/heads/main .env secret_env_file env_file"]
+    );
+}
+
+#[test]
+fn an_evil_octopus_merge_is_refused() {
+    let s = Scratch::new();
+    s.write("README", b"seed\n");
+    let seed = s.commit("seed");
+    s.publish("main");
+    for b in ["b1", "b2", "b3"] {
+        s.checkout("main");
+        s.branch(b);
+        s.write(&format!("{b}.txt"), b.as_bytes());
+        s.commit(b);
+    }
+    s.checkout("main");
+    s.git(
+        Some(&s.work),
+        &["merge", "-q", "--no-ff", "--no-commit", "b1", "b2", "b3"],
+    );
+    s.write("creds.txt", AWS);
+    let tip = s.stage_commit("evil octopus");
+    assert_eq!(
+        s.work_git(&["rev-list", "--parents", "-n", "1", &tip])
+            .split(' ')
+            .count(),
+        5,
+        "the merge has four parents"
+    );
+    assert_eq!(
+        generic(&s, moved(&seed, &tip, "refs/heads/main")),
+        ["refs/heads/main creds.txt secret_pattern aws"]
+    );
 }
 
 fn sha(s: &str) -> Sha {

@@ -258,26 +258,61 @@ impl Git {
     /// exactly what `peel` returns for it, a per-name failure included. A spawn or exit failure,
     /// or a reply count other than the input count, fails the whole call. Empty input runs no git.
     pub fn peel_each(&self, shas: &[Sha]) -> Result<Vec<PeelAnswer>, GitCmdError> {
-        const SUB: &str = "cat-file";
         if shas.is_empty() {
             return Ok(Vec::new());
         }
+        let lines = self.peel_lines(shas, None)?;
+        Ok(lines.iter().map(|line| peel_line(line)).collect())
+    }
+
+    /// One `cat-file --batch-check` over `<sha>^{}` for every name, then `<rev>^{commit}`: the
+    /// peels exactly as `peel_each` answers them, and the commit `rev` names: `Some` for a
+    /// commit, `None` for a `missing` reply (absent, dangling, or not peeling to a commit). Any
+    /// other reply line is `GitCmdError::Output` in that slot alone; a `rev` with a space or
+    /// newline is not asked and answers `GitCmdError::Output`. A spawn or exit failure, or a
+    /// reply count other than the lines asked, fails the whole call. Always runs git.
+    pub fn peel_each_and_commit(
+        &self,
+        shas: &[Sha],
+        rev: &str,
+    ) -> Result<(Vec<PeelAnswer>, CommitAnswer), GitCmdError> {
+        // The whole input line is the name, so a space or newline would ask something else.
+        let askable = !rev.contains([' ', '\n']);
+        let mut lines = self.peel_lines(shas, askable.then_some(rev))?;
+        let commit = match askable.then(|| lines.pop()).flatten() {
+            Some(line) => commit_line(&line),
+            None => Err(GitCmdError::Output {
+                subcommand: "cat-file",
+                detail: format!("a revision with a space or newline: {rev:?}"),
+            }),
+        };
+        Ok((lines.iter().map(|line| peel_line(line)).collect(), commit))
+    }
+
+    /// Runs `cat-file --batch-check` over `<sha>^{}` for every name, then `<rev>^{commit}` when
+    /// given, and returns one reply line per line asked; any other reply count fails closed.
+    fn peel_lines(&self, shas: &[Sha], rev: Option<&str>) -> Result<Vec<String>, GitCmdError> {
+        const SUB: &str = "cat-file";
         let mut input = Vec::with_capacity(shas.len() * 68);
         for sha in shas {
             input.extend_from_slice(sha.as_str().as_bytes());
             input.extend_from_slice(b"^{}\n");
         }
+        if let Some(rev) = rev {
+            input.extend_from_slice(format!("{rev}^{{commit}}\n").as_bytes());
+        }
+        let asked = shas.len() + usize::from(rev.is_some());
         let out = self.run(SUB, &[OsStr::new("--batch-check")], Some(input))?;
         let text = String::from_utf8_lossy(&out);
-        let lines: Vec<&str> = text.lines().collect();
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
         // Replies pair with names by position, so a lost or extra line fails every name.
-        if lines.len() != shas.len() {
+        if lines.len() != asked {
             return Err(GitCmdError::Output {
                 subcommand: SUB,
-                detail: format!("{} replies for {} names", lines.len(), shas.len()),
+                detail: format!("{} replies for {asked} names", lines.len()),
             });
         }
-        Ok(lines.into_iter().map(peel_line).collect())
+        Ok(lines)
     }
 
     /// `merge-base --is-ancestor <old> <new>`: whether `old` is reachable from `new`. git
@@ -525,41 +560,65 @@ impl Git {
     /// `diff-tree -r -z <old> <new>`: every path whose blob differs between the two trees,
     /// statuses `A`, `M`, `T` and `D`, with each side's blob or `None`.
     pub fn tip_diff(&self, old: &Sha, new: &Sha) -> Result<Vec<TipEntry>, GitCmdError> {
-        const SUB: &str = "diff-tree";
         let args = ["-r", "-z", old.as_str(), new.as_str()].map(OsStr::new);
-        let out = self.run(SUB, &args, None)?;
-        let unexpected = |record: &[u8]| GitCmdError::Output {
-            subcommand: SUB,
-            detail: format!("{:?}", String::from_utf8_lossy(record)),
-        };
-        // The same header-then-path walk as `changed_entries`. A side that is all zeros (the
-        // path is absent there) or a gitlink carries no blob, so it reads as `None`.
-        let side = |mode: &[u8], sha: &[u8], record: &[u8]| -> Result<_, GitCmdError> {
-            let sha = parse_sha(sha).ok_or_else(|| unexpected(record))?;
-            let absent = mode == b"160000" || sha.as_str().bytes().all(|b| b == b'0');
-            Ok((!absent).then_some(sha))
-        };
+        let out = self.run("diff-tree", &args, None)?;
         let mut entries = Vec::new();
-        let mut records = out.split(|&b| b == 0).filter(|r| !r.is_empty());
-        while let Some(record) = records.next() {
-            let header = record
-                .strip_prefix(b":")
-                .ok_or_else(|| unexpected(record))?;
-            let path = records.next().ok_or_else(|| unexpected(record))?;
-            let fields: Vec<&[u8]> = header.split(|&b| b == b' ').collect();
-            let [old_mode, new_mode, old_sha, new_sha, status] = fields[..] else {
-                return Err(unexpected(record));
-            };
-            if !matches!(status, b"A" | b"M" | b"T" | b"D") {
-                continue;
+        tip_records(&out, |record| match record {
+            TipRecord::Tip(sha) => Err(GitCmdError::Output {
+                subcommand: "diff-tree",
+                detail: format!("{:?}", sha.as_str()),
+            }),
+            TipRecord::Entry(entry) => {
+                entries.push(entry);
+                Ok(())
             }
-            entries.push(TipEntry {
-                path: path.to_vec(),
-                old: side(old_mode, old_sha, record)?,
-                new: side(new_mode, new_sha, record)?,
+        })?;
+        Ok(entries)
+    }
+
+    /// `diff-tree -r -z --stdin` fed `<tip> <base>` once per distinct tip: per input tip, in
+    /// order, exactly what `tip_diff(base, tip)` returns; a repeated tip gets the same list, a tip
+    /// with no difference an empty one. A header naming no fed tip, or an entry before any
+    /// header, is `GitCmdError::Output`. Empty `tips` runs no git.
+    pub fn tip_diffs(&self, base: &Sha, tips: &[Sha]) -> Result<Vec<Vec<TipEntry>>, GitCmdError> {
+        const SUB: &str = "diff-tree";
+        if tips.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut slot: HashMap<&Sha, usize> = HashMap::new();
+        let mut input = Vec::new();
+        for tip in tips {
+            let next = slot.len();
+            slot.entry(tip).or_insert_with(|| {
+                input.extend_from_slice(format!("{tip} {base}\n").as_bytes());
+                next
             });
         }
-        Ok(entries)
+        let out = self.run(SUB, &["-r", "-z", "--stdin"].map(OsStr::new), Some(input))?;
+        // Each header routes the entries after it to its tip; an entry with no header before
+        // it, or a header git was not fed, fails closed.
+        let mut lists: Vec<Vec<TipEntry>> = vec![Vec::new(); slot.len()];
+        let mut current: Option<usize> = None;
+        tip_records(&out, |record| {
+            let stray = |detail: String| GitCmdError::Output {
+                subcommand: SUB,
+                detail,
+            };
+            match record {
+                TipRecord::Tip(sha) => {
+                    let si = slot
+                        .get(&sha)
+                        .ok_or_else(|| stray(format!("{:?}", sha.as_str())))?;
+                    current = Some(*si);
+                }
+                TipRecord::Entry(entry) => {
+                    let si = current.ok_or_else(|| stray(entry.path_lossy()))?;
+                    lists[si].push(entry);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(tips.iter().map(|tip| lists[slot[tip]].clone()).collect())
     }
 
     /// `cat-file --batch-check` on `<rev>:<path>`: the blob there, `None` when the path is
@@ -912,7 +971,25 @@ fn blob_reply(line: &[u8]) -> Result<Option<(Sha, u64)>, GitCmdError> {
 }
 
 /// One name's answer within `peel_each`.
-type PeelAnswer = Result<(Sha, ObjectType), GitCmdError>;
+pub type PeelAnswer = Result<(Sha, ObjectType), GitCmdError>;
+
+/// One name's commit answer within `peel_each_and_commit`.
+pub type CommitAnswer = Result<Option<Sha>, GitCmdError>;
+
+/// One `<rev>^{commit}` reply line: `Some` for a commit, `None` for a `missing` line (git echoes
+/// the asked name first), and `GitCmdError::Output` for any other line, another type included.
+fn commit_line(line: &str) -> CommitAnswer {
+    if line.ends_with(" missing") {
+        return Ok(None);
+    }
+    match parse_header(line.as_bytes()) {
+        Some(Header::Found { sha, kind, .. }) if kind == b"commit" => Ok(Some(sha)),
+        _ => Err(GitCmdError::Output {
+            subcommand: "cat-file",
+            detail: format!("{line:?}"),
+        }),
+    }
+}
 
 /// One `peel` reply line: `<sha> <type> <size>` for a commit, tree or blob, anything else
 /// (a `missing` line, a tag, a malformed line) is `GitCmdError::Output` naming the line.
@@ -995,6 +1072,55 @@ fn diff_records(
         }
         let sha = parse_sha(fields[2 * parents + 1]).ok_or_else(|| unexpected(record))?;
         each(DiffRecord::Entry(Entry::new(path.to_vec(), sha)))?;
+    }
+    Ok(())
+}
+
+/// One record of plain `diff-tree -r -z` output, as `tip_records` hands it on: a tip's name
+/// header (only with `--stdin`), or a path with the blob on each side.
+enum TipRecord {
+    Tip(Sha),
+    Entry(TipEntry),
+}
+
+/// Walks plain `diff-tree -r -z` output: each header that is an object name, and each path with
+/// status `A`, `M`, `T` or `D`; other statuses are skipped. A side that is all zeros (the path is
+/// absent there) or a gitlink carries no blob, so it reads as `None`. A record of any other shape
+/// is `GitCmdError::Output`, as is any error `each` returns.
+fn tip_records(
+    out: &[u8],
+    mut each: impl FnMut(TipRecord) -> Result<(), GitCmdError>,
+) -> Result<(), GitCmdError> {
+    let unexpected = |record: &[u8]| GitCmdError::Output {
+        subcommand: "diff-tree",
+        detail: format!("{:?}", String::from_utf8_lossy(record)),
+    };
+    let side = |mode: &[u8], sha: &[u8], record: &[u8]| -> Result<_, GitCmdError> {
+        let sha = parse_sha(sha).ok_or_else(|| unexpected(record))?;
+        let absent = mode == b"160000" || sha.as_str().bytes().all(|b| b == b'0');
+        Ok((!absent).then_some(sha))
+    };
+    let mut records = out.split(|&b| b == 0).filter(|r| !r.is_empty());
+    while let Some(record) = records.next() {
+        let Some(header) = record.strip_prefix(b":") else {
+            each(TipRecord::Tip(
+                parse_sha(record).ok_or_else(|| unexpected(record))?,
+            ))?;
+            continue;
+        };
+        let path = records.next().ok_or_else(|| unexpected(record))?;
+        let fields: Vec<&[u8]> = header.split(|&b| b == b' ').collect();
+        let [old_mode, new_mode, old_sha, new_sha, status] = fields[..] else {
+            return Err(unexpected(record));
+        };
+        if !matches!(status, b"A" | b"M" | b"T" | b"D") {
+            continue;
+        }
+        each(TipRecord::Entry(TipEntry {
+            path: path.to_vec(),
+            old: side(old_mode, old_sha, record)?,
+            new: side(new_mode, new_sha, record)?,
+        }))?;
     }
     Ok(())
 }

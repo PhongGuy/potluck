@@ -710,3 +710,183 @@ fn new_commit_set_lists_the_named_commits_no_ref_reaches_in_one_call() {
         vec!["rev-list --stdin --not --all".to_owned()]
     );
 }
+
+#[test]
+fn peel_each_and_commit_adds_the_commit_a_revision_names_to_the_same_call() {
+    let s = Scratch::new();
+    s.write("a.txt", b"a\n");
+    let c = s.commit("c");
+    s.publish("main");
+    let tree = s.work_git(&["rev-parse", "HEAD^{tree}"]);
+    // update-ref refuses a non-commit under refs/heads, so the ref file is written directly.
+    std::fs::write(s.bare.join("refs/heads/tree"), format!("{}\n", tree.trim())).unwrap();
+    let log = s.dir.path().join("spawns.log");
+    let git = counting_git(&s, &log);
+    let names = [sha(&c), sha(&"b".repeat(40))];
+    let plain = format!("{:?}", git_for(&s).peel_each(&names).unwrap());
+    for (rev, want) in [
+        ("refs/heads/main", Some(sha(&c))),
+        ("refs/heads/absent", None),
+        ("refs/heads/tree", None),
+        (c.as_str(), Some(sha(&c))),
+    ] {
+        let (peels, commit) = git.peel_each_and_commit(&names, rev).unwrap();
+        assert_eq!(format!("{peels:?}"), plain, "{rev}");
+        assert_eq!(commit.unwrap(), want, "{rev}");
+    }
+    assert_eq!(
+        count(&log, "cat-file --batch-check"),
+        4,
+        "{:?}",
+        spawns(&log)
+    );
+    assert_eq!(spawns(&log).len(), 4, "{:?}", spawns(&log));
+}
+
+#[test]
+fn peel_each_and_commit_never_asks_a_revision_with_a_space_or_newline() {
+    let s = Scratch::new();
+    s.write("a.txt", b"a\n");
+    let c = s.commit("c");
+    s.publish("main");
+    for rev in ["refs/heads/a b", "refs/heads/main\nrefs/heads/main"] {
+        let (peels, commit) = git_for(&s).peel_each_and_commit(&[sha(&c)], rev).unwrap();
+        assert_eq!(peels.len(), 1);
+        assert!(peels[0].is_ok(), "{rev:?}: {peels:?}");
+        assert!(
+            matches!(
+                commit,
+                Err(GitCmdError::Output {
+                    subcommand: "cat-file",
+                    ..
+                })
+            ),
+            "{rev:?}: {commit:?}"
+        );
+    }
+}
+
+#[test]
+fn peel_each_and_commit_fails_closed_on_an_odd_or_short_reply() {
+    let s = Scratch::new();
+    s.write("a.txt", b"a\n");
+    let c = s.commit("c");
+    s.publish("main");
+    let iso = s.isolated_git();
+    // Asks for the tree instead, so git answers a well-formed line of another type.
+    let odd = s.script(
+        "odd-git",
+        &format!(
+            "if [ \"$1\" = cat-file ]; then sed 's/\\^{{commit}}$/^{{tree}}/' | '{iso}' \"$@\"; exit $?; fi\nexec '{iso}' \"$@\"\n",
+            iso = iso.display()
+        ),
+    );
+    let (peels, commit) = Git::new(odd, Some(s.bare.clone()))
+        .peel_each_and_commit(&[sha(&c)], "refs/heads/main")
+        .unwrap();
+    assert!(peels[0].is_ok(), "{peels:?}");
+    assert!(
+        matches!(
+            commit,
+            Err(GitCmdError::Output {
+                subcommand: "cat-file",
+                ..
+            })
+        ),
+        "{commit:?}"
+    );
+    let short = s.script(
+        "short-git",
+        &format!(
+            "if [ \"$1\" = cat-file ]; then '{iso}' \"$@\" | head -n 1; exit 0; fi\nexec '{iso}' \"$@\"\n",
+            iso = iso.display()
+        ),
+    );
+    let err = Git::new(short, Some(s.bare.clone()))
+        .peel_each_and_commit(&[sha(&c)], "refs/heads/main")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GitCmdError::Output {
+                subcommand: "cat-file",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn tip_diffs_answers_each_tip_like_tip_diff_in_one_call() {
+    let s = Scratch::new();
+    s.write("a.t", b"a\n");
+    s.write("b.t", b"b\n");
+    let base = s.commit("base");
+    s.publish("main");
+    s.branch("feat");
+    s.write("a.t", b"changed\n");
+    s.write("c t.t", b"spaced\n");
+    let feat = s.commit("feat");
+    s.checkout("main");
+    s.write("d.t", b"d\n");
+    s.commit("main moves");
+    let merge = s.merge("feat");
+    s.stage("main");
+    s.git(Some(&s.work), &["checkout", "-q", "--orphan", "lone"]);
+    s.git(Some(&s.work), &["rm", "-q", "-r", "-f", "."]);
+    s.write("o.t", b"o\n");
+    let lone = s.commit("lone");
+    s.stage("lone");
+    let log = s.dir.path().join("spawns.log");
+    let git = counting_git(&s, &log);
+    let tips = [sha(&feat), sha(&merge), sha(&lone), sha(&base), sha(&feat)];
+    let each = git.tip_diffs(&sha(&base), &tips).unwrap();
+    assert_eq!(spawns(&log), ["diff-tree -r -z --stdin"]);
+    assert_eq!(each.len(), tips.len());
+    let plain = git_for(&s);
+    for (tip, got) in tips.iter().zip(&each) {
+        assert_eq!(got, &plain.tip_diff(&sha(&base), tip).unwrap(), "{tip}");
+    }
+    assert!(each[3].is_empty(), "the base itself has no difference");
+    assert!(!each[0].is_empty() && !each[2].is_empty());
+    assert!(git.tip_diffs(&sha(&base), &[]).unwrap().is_empty());
+    assert_eq!(spawns(&log).len(), 1, "empty input runs no git");
+}
+
+#[test]
+fn tip_diffs_fails_closed_on_a_header_it_did_not_feed_or_a_failing_git() {
+    let s = Scratch::new();
+    s.write("a.t", b"a\n");
+    let base = s.commit("base");
+    s.publish("main");
+    s.write("a.t", b"b\n");
+    let tip = s.stage_commit("tip");
+    let iso = s.isolated_git();
+    let stray = s.script(
+        "stray-git",
+        &format!(
+            "if [ \"$1\" = diff-tree ]; then printf '%s\\0' '{}'; '{iso}' \"$@\"; exit $?; fi\nexec '{iso}' \"$@\"\n",
+            "c".repeat(40),
+            iso = iso.display()
+        ),
+    );
+    let err = Git::new(stray, Some(s.bare.clone()))
+        .tip_diffs(&sha(&base), &[sha(&tip)])
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GitCmdError::Output {
+                subcommand: "diff-tree",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let broken = s.script("broken-git", "cat >/dev/null\necho boom >&2\nexit 128\n");
+    let err = Git::new(broken, Some(s.bare.clone()))
+        .tip_diffs(&sha(&base), &[sha(&tip)])
+        .unwrap_err();
+    assert!(matches!(err, GitCmdError::Failed { .. }), "{err:?}");
+}

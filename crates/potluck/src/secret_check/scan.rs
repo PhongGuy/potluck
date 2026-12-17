@@ -215,7 +215,12 @@ pub fn scan_with(
     }
     let kind = GuardedRules(rules);
     let role = kind_role(env.role());
-    let peels = Peels::ask(git, updates)?;
+    // A writer's relaxations are judged against the default branch, asked with the peels.
+    let base = env
+        .default_branch()
+        .filter(|_| role != Role::Admin && rules.is_some())
+        .map(|default| format!("refs/heads/{default}"));
+    let peels = Peels::ask(git, updates, base.as_deref())?;
     let new_tags = if env.is_import() {
         NewTags::default()
     } else {
@@ -369,12 +374,11 @@ pub fn scan_with(
     }
     // A writer's relaxation on another branch is judged again against the default branch's
     // pre-push tip, and dropped at each path where that judgment finds no relaxation: the change
-    // relaxes nothing a writer could not push there. The default tip is looked up once, if needed.
+    // relaxes nothing a writer could not push there. The default tip is read only if needed.
     if role != Role::Admin
         && let Some(default) = env.default_branch()
     {
         let default_ref = format!("refs/heads/{default}");
-        let mut default_tip: Option<Option<Sha>> = None;
         for (ri, update) in updates.iter().enumerate() {
             let Some(diff) = diffs[ri].as_deref() else {
                 continue;
@@ -392,11 +396,7 @@ pub fn scan_with(
             if relaxed.is_empty() {
                 continue;
             }
-            let base = match &default_tip {
-                Some(tip) => tip.clone(),
-                None => default_tip.insert(git.branch_tip(default)?).clone(),
-            };
-            let Some(base) = base else {
+            let Some(base) = peels.base()? else {
                 continue;
             };
             let (new, _) = peels.get(update.new())?;
@@ -915,15 +915,20 @@ fn format_pass(
     Ok(refused)
 }
 
-/// The peel of every non-delete update's new value, asked of git once per push. A name's own
-/// failure is kept and raised at the first ref that reads it, where a per-ref peel would fail.
-struct Peels(HashMap<Sha, KeptPeel>);
+/// The peel of every non-delete update's new value, and the default branch's commit when asked,
+/// asked of git once per push. A name's own failure is kept and raised at the first read of it,
+/// where a per-ref peel would fail.
+struct Peels {
+    map: HashMap<Sha, KeptPeel>,
+    base: Result<Option<Sha>, (&'static str, String)>,
+}
 
 /// A peel, or the subcommand and detail of its failure, rebuilt on each read.
 type KeptPeel = Result<(Sha, ObjectType), (&'static str, String)>;
 
 impl Peels {
-    fn ask(git: &Git, updates: &[RefUpdate]) -> Result<Peels, ScanError> {
+    /// Asks for `base` too when given and the push has a non-delete update; else it stays `None`.
+    fn ask(git: &Git, updates: &[RefUpdate], base: Option<&str>) -> Result<Peels, ScanError> {
         let mut names: Vec<Sha> = Vec::new();
         let mut distinct: HashSet<&Sha> = HashSet::new();
         for update in updates.iter().filter(|u| !u.is_delete()) {
@@ -931,7 +936,18 @@ impl Peels {
                 names.push(update.new().clone());
             }
         }
-        let answers = git.peel_each(&names)?;
+        let (answers, base) = match base.filter(|_| !names.is_empty()) {
+            Some(rev) => {
+                let (answers, commit) = git.peel_each_and_commit(&names, rev)?;
+                let kept = match commit {
+                    Ok(tip) => Ok(tip),
+                    Err(GitCmdError::Output { subcommand, detail }) => Err((subcommand, detail)),
+                    Err(other) => return Err(ScanError::Git(other)),
+                };
+                (answers, kept)
+            }
+            None => (git.peel_each(&names)?, Ok(None)),
+        };
         let mut map = HashMap::with_capacity(names.len());
         for (name, answer) in names.into_iter().zip(answers) {
             // A per-name failure is only ever an unreadable reply line; anything else fails now.
@@ -942,12 +958,23 @@ impl Peels {
             };
             map.insert(name, kept);
         }
-        Ok(Peels(map))
+        Ok(Peels { map, base })
+    }
+
+    /// The default branch's commit, `None` when not asked or missing; a kept failure fails here.
+    fn base(&self) -> Result<Option<Sha>, ScanError> {
+        match &self.base {
+            Ok(tip) => Ok(tip.clone()),
+            Err((subcommand, detail)) => Err(ScanError::Git(GitCmdError::Output {
+                subcommand,
+                detail: detail.clone(),
+            })),
+        }
     }
 
     /// The peel of `sha`, which must be one of the asked names; any other fails closed.
     fn get(&self, sha: &Sha) -> Result<(Sha, ObjectType), ScanError> {
-        match self.0.get(sha) {
+        match self.map.get(sha) {
             Some(Ok(peeled)) => Ok(peeled.clone()),
             Some(Err((subcommand, detail))) => Err(ScanError::Git(GitCmdError::Output {
                 subcommand,
@@ -976,7 +1003,7 @@ impl NewTags {
         let mut tips: Vec<Sha> = Vec::new();
         let mut distinct: HashSet<&Sha> = HashSet::new();
         for update in updates.iter().filter(|u| !u.is_delete()) {
-            if let Some(Ok((target, _))) = peels.0.get(update.new())
+            if let Some(Ok((target, _))) = peels.map.get(update.new())
                 && target != update.new()
                 && distinct.insert(update.new())
             {

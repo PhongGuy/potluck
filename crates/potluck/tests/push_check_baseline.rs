@@ -306,6 +306,35 @@ fn failing_git(s: &Scratch, pattern: &str) -> Git {
     Git::new(script, Some(s.bare.clone()))
 }
 
+/// `counting_git` that also logs each `^{commit}` line fed to `cat-file --batch-check` as
+/// `lookup <line>`, right after that spawn's argv line.
+fn lookup_git(s: &Scratch, log: &Path) -> Git {
+    let script = s.script(
+        "lookup-git",
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{log}'\nif [ \"$*\" = 'cat-file --batch-check' ]; then\n  in='{dir}/lookup-in-'$$\n  cat >\"$in\"\n  grep '\\^{{commit}}$' \"$in\" | sed 's/^/lookup /' >> '{log}'\n  exec '{iso}' \"$@\" <\"$in\"\nfi\nexec '{iso}' \"$@\"\n",
+            log = log.display(),
+            dir = s.dir.path().display(),
+            iso = s.isolated_git().display()
+        ),
+    );
+    Git::new(script, Some(s.bare.clone()))
+}
+
+/// A git that asks for the tree wherever the check asks for a commit, so the lookup's reply is
+/// a well-formed line of the wrong type; every other call is unchanged.
+fn odd_lookup_git(s: &Scratch) -> Git {
+    let iso = s.isolated_git();
+    let script = s.script(
+        "odd-lookup-git",
+        &format!(
+            "if [ \"$*\" = 'cat-file --batch-check' ]; then sed 's/\\^{{commit}}$/^{{tree}}/' | '{iso}' \"$@\"; exit $?; fi\nexec '{iso}' \"$@\"\n",
+            iso = iso.display()
+        ),
+    );
+    Git::new(script, Some(s.bare.clone()))
+}
+
 const RELAX_FEAT: &str = "refs/heads/feat a.t safety_relaxation relax_test";
 
 #[test]
@@ -335,12 +364,7 @@ fn a_git_failure_in_the_baseline_diff_fails_the_check() {
 fn a_failing_default_branch_lookup_fails_the_check() {
     let (s, old, _, new) = relaxed_main_merged();
     let push = [moved(&old, &new, "refs/heads/feat")];
-    let got = scan_test(
-        Act::Relax,
-        Role::Write,
-        &failing_git(&s, "rev-parse*"),
-        &push,
-    );
+    let got = scan_test(Act::Relax, Role::Write, &odd_lookup_git(&s), &push);
     assert!(matches!(got, Err(ScanError::Git(_))), "{got:?}");
 }
 
@@ -415,11 +439,18 @@ fn two_branches_merging_main_look_the_default_branch_up_once() {
         moved(&old, &new, "refs/heads/feat2"),
     ];
     let log = s.dir.path().join("two.log");
-    let found = scan_test(Act::Relax, Role::Write, &counting_git(&s, &log), &push).unwrap();
+    let found = scan_test(Act::Relax, Role::Write, &lookup_git(&s, &log), &push).unwrap();
     assert_eq!(found, Vec::<String>::new());
     let lines = spawns(&log);
+    assert!(
+        !lines.iter().any(|l| l.starts_with("rev-parse")),
+        "{lines:?}"
+    );
+    // The lookup rides on the peel call, which is the scan's first git child.
+    assert_eq!(lines[0], "cat-file --batch-check", "{lines:?}");
+    assert_eq!(lines[1], "lookup refs/heads/main^{commit}", "{lines:?}");
     assert_eq!(
-        lines.iter().filter(|l| l.starts_with("rev-parse")).count(),
+        lines.iter().filter(|l| l.starts_with("lookup ")).count(),
         1,
         "{lines:?}"
     );

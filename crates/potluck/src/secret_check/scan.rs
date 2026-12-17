@@ -194,9 +194,10 @@ pub fn scan(env: &HookEnv, updates: &[RefUpdate], git: &Git) -> Result<Vec<Rejec
 /// earlier hit has the same ref, path and rule. When `env` names a kind and a rule set is given,
 /// every created or format-touching update to a commit gets a format pass: its `format_file` must
 /// hold a format the rule set lists, or the ref gets one `format_unsupported` finding, sorted
-/// last. For a non-admin, `default_branch_rewrites`, `foreign_refs` and `tag_rewrites` over each
-/// update add their refusals last, followed per ref by `default_branch_missing` over the whole
-/// push.
+/// last. A created tag whose peeled commit the repository's refs already reach is not judged,
+/// except in import mode. For a non-admin, `default_branch_rewrites`, `foreign_refs` and
+/// `tag_rewrites` over each update add their refusals last, followed per ref by
+/// `default_branch_missing` over the whole push.
 /// A `safety_relaxation` finding is dropped for an admin pusher.
 pub fn scan_with(
     env: &HookEnv,
@@ -742,10 +743,11 @@ fn judge_tip_batch(
 /// Judges the workspace format at each update's new tip, in update order: a ref whose format
 /// file holds a version the rule set lists passes, any other gets a `format_unsupported`
 /// rejection at the format file. Only a created ref (or one whose old value is not a commit) and
-/// an update whose tip diff lists the format file are judged; a delete, a tree or blob target and
-/// a push without a rule set are not. `diffs` holds each update's `ref_tip_diff`. Outside an
-/// import, the peeled commits of created tags are put to one `new_commit_set` question, whose
-/// git failure is `ScanError::Git`.
+/// an update whose tip diff lists the format file are judged; a delete, a tree or blob target, a
+/// push without a rule set, and outside an import a created tag whose peeled commit the refs
+/// already reach are not. `diffs` holds each update's `ref_tip_diff`. Reachability is one
+/// `new_commit_set` question over the created tags' peeled commits, whose git failure is
+/// `ScanError::Git`.
 fn format_pass(
     kind: GuardedRules<'_>,
     updates: &[RefUpdate],
@@ -759,9 +761,11 @@ fn format_pass(
     };
     // Decide which refs are judged, asking the rule set for the file once per such ref.
     let mut deciding: Vec<(usize, Sha, &'static str)> = Vec::new();
-    // Created tags' commits, in update order without repeats, for one reachability question.
+    // Created tags' commits, in update order without repeats, for one reachability question;
+    // `created_tag` marks the judged refs whose verdict waits on its answer.
     let mut tag_commits: Vec<Sha> = Vec::new();
     let mut tag_commit_set: HashSet<Sha> = HashSet::new();
+    let mut created_tag: HashSet<usize> = HashSet::new();
     for (ri, update) in updates.iter().enumerate() {
         if update.is_delete() {
             continue;
@@ -770,11 +774,11 @@ fn format_pass(
         if new_type != ObjectType::Commit {
             continue;
         }
-        if update.name().starts_with(b"refs/tags/")
-            && update.old().is_zero()
-            && tag_commit_set.insert(new.clone())
-        {
-            tag_commits.push(new.clone());
+        if update.name().starts_with(b"refs/tags/") && update.old().is_zero() {
+            created_tag.insert(ri);
+            if tag_commit_set.insert(new.clone()) {
+                tag_commits.push(new.clone());
+            }
         }
         let file = guarded(|| rules.format_file())?;
         // An update that leaves the file alone keeps the format it was accepted with before.
@@ -786,12 +790,12 @@ fn format_pass(
         }
         deciding.push((ri, new, file));
     }
-    // An import lands where no ref exists yet, so it never asks.
-    let _unreached = if import {
-        HashSet::new()
-    } else {
-        git.new_commit_set(&tag_commits)?
-    };
+    // A created tag on a commit the refs already reach brings no new content and opens no
+    // workspace, so it is not judged; branches always are. An import has no refs, so never asks.
+    if !import {
+        let unreached = git.new_commit_set(&tag_commits)?;
+        deciding.retain(|(ri, new, _)| !created_tag.contains(ri) || unreached.contains(new));
+    }
     // Look every judged tip's file up in one batch per distinct path, then read each distinct
     // blob at or under the cap once.
     let mut found: Vec<Option<(Sha, u64)>> = vec![None; deciding.len()];

@@ -394,10 +394,11 @@ impl Git {
         Ok(targets)
     }
 
-    /// `diff-tree -r -m --root -z --stdin` over `commits`: each path a commit adds or changes
-    /// against each of its parents (a root commit's whole tree), statuses `A`, `M`, `T`;
-    /// deletions and mode-160000 entries left out; deduplicated by (path, sha) in first-seen
-    /// order. Empty input yields empty output without running git. Any number of commits.
+    /// `diff-tree -r -c --root -z --stdin` over `commits`: each path a commit's result adds or
+    /// changes against every one of its parents (a plain commit's diff, a root commit's whole
+    /// tree), so a clean merge yields nothing; deletions and mode-160000 entries left out;
+    /// deduplicated by (path, sha) in first-seen order. Empty input yields empty output without
+    /// running git. Any number of commits.
     pub fn changed_entries(&self, commits: &[Sha]) -> Result<Vec<Entry>, GitCmdError> {
         const SUB: &str = "diff-tree";
         if commits.is_empty() {
@@ -417,7 +418,7 @@ impl Git {
         Ok(entries)
     }
 
-    /// `diff-tree -r -m --root -z --stdin` once over every list's commits: per list, exactly what
+    /// `diff-tree -r -c --root -z --stdin` once over every list's commits: per list, exactly what
     /// `changed_entries` returns for that list alone. A commit is fed once and its entries go to
     /// the first list naming it; a header naming no fed commit is `GitCmdError::Output`. All lists
     /// empty runs no git.
@@ -895,17 +896,19 @@ fn first_tokens(subcommand: &'static str, out: &[u8]) -> Result<Vec<Sha>, GitCmd
 }
 
 /// `diff-tree` arguments shared by `changed_entries` and `changed_entries_each`.
-const DIFF_STDIN: [&str; 5] = ["-r", "-m", "--root", "-z", "--stdin"];
+const DIFF_STDIN: [&str; 5] = ["-r", "-c", "--root", "-z", "--stdin"];
 
-/// One record of `diff-tree -r -z --stdin` output, as `diff_records` hands it on.
+/// One record of `diff-tree -r -z --stdin` output, plain or combined, as `diff_records` hands it
+/// on: a commit name, or a path with its result blob.
 enum DiffRecord {
     Commit(Sha),
     Entry(Entry),
 }
 
-/// Walks `diff-tree -r -z --stdin` output: each commit-name header, and each path added,
-/// modified or type-changed outside a gitlink; deletions and gitlinks are skipped. A record of
-/// any other shape is `GitCmdError::Output`, as is any error `each` returns.
+/// Walks `diff-tree -r -z --stdin` output, plain or combined (`-c`): each commit-name header, and
+/// each path whose result side is a blob, with that blob; results that are absent or gitlinks
+/// are skipped. A record of any other shape is `GitCmdError::Output`, as is any error `each`
+/// returns.
 fn diff_records(
     out: &[u8],
     mut each: impl FnMut(DiffRecord) -> Result<(), GitCmdError>,
@@ -918,21 +921,24 @@ fn diff_records(
     // Without rename detection every header carries exactly one path.
     let mut records = out.split(|&b| b == 0).filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
-        let Some(header) = record.strip_prefix(b":") else {
+        let parents = record.iter().take_while(|&&b| b == b':').count();
+        if parents == 0 {
             each(DiffRecord::Commit(
                 parse_sha(record).ok_or_else(|| unexpected(record))?,
             ))?;
             continue;
-        };
+        }
         let path = records.next().ok_or_else(|| unexpected(record))?;
-        let fields: Vec<&[u8]> = header.split(|&b| b == b' ').collect();
-        let [_old_mode, new_mode, _old_sha, new_sha, status] = fields[..] else {
+        // One colon per parent, then a mode per parent and the result's, the same for shas,
+        // and one status letter per parent; only the result side is read.
+        let fields: Vec<&[u8]> = record[parents..].split(|&b| b == b' ').collect();
+        if fields.len() != 2 * parents + 3 || fields[2 * parents + 2].len() != parents {
             return Err(unexpected(record));
-        };
-        if !matches!(status, b"A" | b"M" | b"T") || new_mode == b"160000" {
+        }
+        if matches!(fields[parents], b"000000" | b"160000") {
             continue;
         }
-        let sha = parse_sha(new_sha).ok_or_else(|| unexpected(record))?;
+        let sha = parse_sha(fields[2 * parents + 1]).ok_or_else(|| unexpected(record))?;
         each(DiffRecord::Entry(Entry::new(path.to_vec(), sha)))?;
     }
     Ok(())

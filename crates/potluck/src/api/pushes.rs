@@ -84,10 +84,10 @@ pub(crate) fn ref_updates(moves: &[RefMove]) -> Vec<RefUpdate> {
         .collect()
 }
 
-/// Re-checks an accepted admin or override push on a blocking thread: its safety relaxations,
-/// in a kind with a rule set, and any
-/// rewrite of the default branch, any write that leaves it missing, any ref written outside
-/// branches and tags, and any tag moved or deleted. Any other push, or one with no updates, returns at once.
+/// Re-checks an accepted admin or override push on a blocking thread: its safety relaxations, in
+/// a kind with a rule set, any rewrite of the default branch, any write that leaves it missing,
+/// any ref written outside branches and tags, and any tag moved or deleted. Any other push, or
+/// one with no updates, returns at once.
 pub(crate) async fn recheck_admin_push(
     state: &AppState,
     push: &PushContext,

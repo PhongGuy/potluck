@@ -7,7 +7,13 @@ thread_local! {
     static CAPTURE: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
 }
 
-/// Writes into the current thread's capture buffer, if it has one, and drops the bytes otherwise.
+/// The live watches: a needle and the lines holding it, from any thread.
+static WATCHES: Mutex<Vec<(&'static str, WatchedLines)>> = Mutex::new(Vec::new());
+
+type WatchedLines = Arc<Mutex<Vec<String>>>;
+
+/// Writes into the current thread's capture buffer, if it has one, and into every watch whose
+/// needle the event holds, and drops the bytes otherwise.
 struct ThreadSink;
 
 impl std::io::Write for ThreadSink {
@@ -17,6 +23,13 @@ impl std::io::Write for ThreadSink {
                 captured.lock().unwrap().extend_from_slice(buf);
             }
         });
+        // The formatter hands over one whole event per write, so a needle is never split.
+        let text = String::from_utf8_lossy(buf);
+        for (needle, lines) in WATCHES.lock().unwrap().iter() {
+            if text.contains(needle) {
+                lines.lock().unwrap().push(text.clone().into_owned());
+            }
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -49,6 +62,33 @@ pub(crate) fn captured_logs(f: impl FnOnce()) -> String {
     f();
     CAPTURE.with(|c| *c.borrow_mut() = None);
     String::from_utf8(captured.lock().unwrap().clone()).unwrap()
+}
+
+/// Collects every event holding `needle`, whichever thread logs it, until dropped. A server
+/// logs from its own worker threads, which `captured_logs` never sees; a needle no other test
+/// logs keeps parallel tests apart.
+pub(crate) struct LogWatch(WatchedLines);
+
+impl LogWatch {
+    pub(crate) fn start(needle: &'static str) -> LogWatch {
+        install_capturing_subscriber();
+        let lines = WatchedLines::default();
+        WATCHES.lock().unwrap().push((needle, Arc::clone(&lines)));
+        LogWatch(lines)
+    }
+
+    pub(crate) fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Drop for LogWatch {
+    fn drop(&mut self) {
+        WATCHES
+            .lock()
+            .unwrap()
+            .retain(|(_, lines)| !Arc::ptr_eq(lines, &self.0));
+    }
 }
 
 #[test]

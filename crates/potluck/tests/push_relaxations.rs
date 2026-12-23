@@ -11,6 +11,7 @@ use crate::common::{
     FullServer, api_admin, api_team, api_user, api_workspace, call, failed, full_server, git, ok,
     write_script,
 };
+use crate::logs::LogWatch;
 
 /// A full server running the real secret check, a seeded `core/api` on `main`, the admin
 /// `root`'s token, writer `bob`'s token and a scratch home.
@@ -98,11 +99,11 @@ impl Arena {
         rows
     }
 
-    /// The rows written before a sentinel: root then moves tag `sentinel` in a clone of its
-    /// own, and once that `tag_move` row lands it must be the last row; the rows before it are
-    /// returned. Each push's bookkeeping is spawned as that push ends, so an earlier push's row
-    /// is due before the sentinel's, and the wait is for an event rather than a fixed pause.
-    async fn rows_before_sentinel(&self) -> Vec<AuditRecord> {
+    /// The rows of the pushes so far, oldest first, once `want` of them have landed. Root then
+    /// moves tag `sentinel` in a clone of its own, and its `tag_move` row must land too, so a
+    /// row nobody expected has had that long to show up. Each push writes its row in its own
+    /// task, so the sentinel's may land before an earlier push's and is found by its ref.
+    async fn settled_rows(&self, want: usize) -> Vec<AuditRecord> {
         let work = self.clone("sentinel", &self.root);
         ok(self.git(&work, &self.root, &["tag", "sentinel"]));
         ok(self.git(&work, &self.root, &["push", "-q", "origin", "sentinel"]));
@@ -114,21 +115,22 @@ impl Arena {
             &["push", "-q", "--force", "origin", "refs/tags/sentinel"],
         ));
         let is_sentinel = |r: &AuditRecord| detail(r)["ref"] == "refs/tags/sentinel";
-        let mut rows = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let rows = self.rows().await;
-                if rows.iter().any(is_sentinel) {
-                    return rows;
+        let (sentinels, rows): (Vec<_>, Vec<_>) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let rows = self.rows().await;
+                    if rows.len() > want && rows.iter().any(is_sentinel) {
+                        return rows;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the sentinel row lands within 10 s");
-        let last = rows.pop().expect("the sentinel row");
-        assert!(is_sentinel(&last), "the sentinel row comes last");
-        assert_eq!(detail(&last)["rule"], "tag_move");
-        assert!(!rows.iter().any(is_sentinel), "one sentinel row");
+            })
+            .await
+            .expect("the expected rows and the sentinel's land within 10 s")
+            .into_iter()
+            .partition(is_sentinel);
+        assert_eq!(sentinels.len(), 1, "one sentinel row");
+        assert_eq!(detail(&sentinels[0])["rule"], "tag_move");
         rows
     }
 }
@@ -145,7 +147,7 @@ async fn an_admin_force_push_to_main_writes_one_row_with_the_old_sha() {
     ok(a.git(&work, &a.root, &["push", "-q", "origin", "main"]));
     let new = a.commit(&work, "two, rewritten\n", true);
     ok(a.git(&work, &a.root, &["push", "-q", "--force", "origin", "main"]));
-    let rows = a.rows_before_sentinel().await;
+    let rows = a.settled_rows(1).await;
     assert_eq!(rows.len(), 1, "only the rewrite is a relaxation");
     let row = &rows[0];
     assert_eq!(
@@ -180,7 +182,7 @@ async fn an_override_backed_force_push_names_the_override() {
     let id = ov["id"].as_i64().unwrap();
     let new = a.commit(&work, "two, rewritten\n", true);
     ok(a.git(&work, &a.bob, &["push", "-q", "--force", "origin", "main"]));
-    let rows = a.rows_before_sentinel().await;
+    let rows = a.settled_rows(1).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].actor_name(), Some("bob"));
     assert_eq!(
@@ -203,7 +205,7 @@ async fn an_admin_tag_move_writes_a_tag_move_row() {
         &a.root,
         &["push", "-q", "--force", "origin", "refs/tags/v1"],
     ));
-    let rows = a.rows_before_sentinel().await;
+    let rows = a.settled_rows(1).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(
         detail(&rows[0]),
@@ -225,7 +227,7 @@ async fn an_admin_push_that_leaves_the_default_branch_missing_writes_a_row() {
         &a.root,
         &["push", "-q", &blank, "HEAD:refs/heads/feature"],
     ));
-    let rows = a.rows_before_sentinel().await;
+    let rows = a.settled_rows(1).await;
     let details: Vec<Value> = rows.iter().map(detail).collect();
     assert_eq!(
         details,
@@ -244,7 +246,7 @@ async fn a_writer_fast_forward_and_a_refused_force_push_write_no_row() {
     a.commit(&work, "two, rewritten\n", true);
     let out = failed(a.git(&work, &a.bob, &["push", "--force", "origin", "main"]));
     assert!(out.contains("force_push"), "{out}");
-    assert!(a.rows_before_sentinel().await.is_empty());
+    assert!(a.settled_rows(0).await.is_empty());
 }
 
 const DB_STRICT: &str = "dbento = 1\n\n[connections.c1]\nengine = \"postgres\"\nhost = \"db1.example.com\"\ndatabase = \"app\"\nuser = \"u1\"\nread_only = true\n\n[connections.c2]\nengine = \"postgres\"\nhost = \"db2.example.com\"\ndatabase = \"app\"\nuser = \"u2\"\nread_only = true\n";
@@ -424,4 +426,78 @@ async fn a_writer_moving_main_and_creating_a_branch_in_one_push_is_judged_agains
         let line = format!("potluck-reject safety_relaxation {name} dbento.toml relax_read_only");
         assert!(out.contains(&line), "{line} in {out}");
     }
+}
+
+/// The "safety relaxation accepted" lines of `watch`, once one naming `branch` is among them.
+async fn relaxation_lines(watch: &LogWatch, branch: &str) -> Vec<String> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut lines = watch.lines();
+            lines.retain(|l| l.contains("safety relaxation accepted"));
+            if lines.iter().any(|l| l.contains(branch)) {
+                return lines;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no relaxation of {branch} logged: {:?}", watch.lines()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relaxation_pushed_under_an_override_is_logged_with_the_override() {
+    let watch = LogWatch::start("refs/heads/watched-override");
+    let a = arena().await;
+    a.dbento().await;
+    let work = a.clone_db("bob-db", &a.bob);
+    ok(a.git(&work, &a.bob, &["checkout", "-q", "-b", "watched-override"]));
+    std::fs::write(work.join("dbento.toml"), db_relaxed(true, false)).unwrap();
+    ok(a.git(&work, &a.bob, &["commit", "-q", "-am", "relax c1"]));
+    let (status, ov) = call(
+        &a.server.api("/workspaces/core/db/overrides"),
+        Method::POST,
+        Some(&a.root),
+        Some(json!({"for_user": "bob", "reason": "relax"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{ov}");
+    ok(a.git(&work, &a.bob, &["push", "-q", "origin", "watched-override"]));
+    let lines = relaxation_lines(&watch, "refs/heads/watched-override").await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for needle in [
+        "bob",
+        "relax_read_only",
+        &format!("override_id={}", ov["id"]),
+    ] {
+        assert!(lines[0].contains(needle), "{needle} in {}", lines[0]);
+    }
+}
+
+// One push carries both branches, so once the relaxed one is logged the other had its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_push_is_logged_only_for_relaxations_the_default_branch_lacks() {
+    let watch = LogWatch::start("refs/heads/watched-admin-");
+    let a = arena().await;
+    let admin = a.dbento().await;
+    let git = |args: &[&str]| ok(a.git(&admin, &a.root, args));
+    git(&["checkout", "-q", "-b", "watched-admin-clean"]);
+    a.commit(&admin, "clean\n", false);
+    git(&["push", "-q", "origin", "watched-admin-clean"]);
+    git(&["checkout", "-q", "main"]);
+    a.admin_relaxes_c1(&admin);
+    git(&["checkout", "-q", "-b", "watched-admin-loose"]);
+    std::fs::write(admin.join("dbento.toml"), db_relaxed(true, true)).unwrap();
+    git(&["commit", "-q", "-am", "relax c2"]);
+    git(&["checkout", "-q", "watched-admin-clean"]);
+    git(&["merge", "-q", "--no-edit", "main"]);
+    git(&[
+        "push",
+        "-q",
+        "origin",
+        "watched-admin-clean",
+        "watched-admin-loose",
+    ]);
+    let lines = relaxation_lines(&watch, "refs/heads/watched-admin-loose").await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(!lines[0].contains("override_id"), "{}", lines[0]);
 }

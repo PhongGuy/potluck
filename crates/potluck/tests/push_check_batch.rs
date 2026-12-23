@@ -720,6 +720,11 @@ fn peel_each_and_commit_adds_the_commit_a_revision_names_to_the_same_call() {
     let tree = s.work_git(&["rev-parse", "HEAD^{tree}"]);
     // update-ref refuses a non-commit under refs/heads, so the ref file is written directly.
     std::fs::write(s.bare.join("refs/heads/tree"), format!("{}\n", tree.trim())).unwrap();
+    std::fs::write(
+        s.bare.join("refs/heads/dangling"),
+        format!("{}\n", "1".repeat(40)),
+    )
+    .unwrap();
     let log = s.dir.path().join("spawns.log");
     let git = counting_git(&s, &log);
     let names = [sha(&c), sha(&"b".repeat(40))];
@@ -728,6 +733,7 @@ fn peel_each_and_commit_adds_the_commit_a_revision_names_to_the_same_call() {
         ("refs/heads/main", Some(sha(&c))),
         ("refs/heads/absent", None),
         ("refs/heads/tree", None),
+        ("refs/heads/dangling", None),
         (c.as_str(), Some(sha(&c))),
     ] {
         let (peels, commit) = git.peel_each_and_commit(&names, rev).unwrap();
@@ -736,11 +742,11 @@ fn peel_each_and_commit_adds_the_commit_a_revision_names_to_the_same_call() {
     }
     assert_eq!(
         count(&log, "cat-file --batch-check"),
-        4,
+        5,
         "{:?}",
         spawns(&log)
     );
-    assert_eq!(spawns(&log).len(), 4, "{:?}", spawns(&log));
+    assert_eq!(spawns(&log).len(), 5, "{:?}", spawns(&log));
 }
 
 #[test]

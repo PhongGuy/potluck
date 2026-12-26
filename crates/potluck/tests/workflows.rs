@@ -39,6 +39,19 @@ fn ci_declares_its_jobs() {
 }
 
 #[test]
+fn ci_runs_on_every_pr_but_on_main_only_when_the_build_cache_changes() {
+    let text = fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let triggers = &text[text.find("\non:\n").expect("an on: block")
+        ..text.find("\npermissions:").expect("a permissions: block")];
+    // An unfiltered `pull_request:` is what lets main skip its run: every change was checked there.
+    // The filtered push keeps the cache on main fresh, which is the one PRs can restore.
+    assert_eq!(
+        triggers.trim(),
+        "on:\n  push:\n    branches: [main]\n    paths:\n      - \"**/Cargo.toml\"\n      - \"**/Cargo.lock\"\n      - .github/workflows/ci.yml\n  pull_request:\n  workflow_dispatch:"
+    );
+}
+
+#[test]
 fn advisories_run_on_dependency_changes_and_daily() {
     let text = fs::read_to_string(repo_root().join(".github/workflows/advisories.yml")).unwrap();
     let triggers = &text[text.find("\non:\n").expect("an on: block")

@@ -1,9 +1,15 @@
-# The gate on every push to main and every pull request: fmt, clippy and the test suite.
+# The gate on every pull request: fmt, clippy and the test suite. Main repeats it only when the
+# dependencies or this file change, to save the build cache PRs restore. After a Rust release, or
+# to check a commit before tagging it, start a run on main by hand.
 name: CI
 
 on:
   push:
     branches: [main]
+    paths:
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - .github/workflows/ci.yml
   pull_request:
   workflow_dispatch:
 

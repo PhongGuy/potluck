@@ -1,6 +1,7 @@
-# From a v* tag, six jobs in order: build smoke-tests the image natively on amd64 and arm64,
-# merge pushes the manifest list by digest, manifest writes the release manifest, sign signs and
-# attests it, tag names it only after that, and draft drafts a release a human publishes.
+# From a v* tag, seven jobs: notes looks up the change list, build smoke-tests the image natively
+# on amd64 and arm64, merge pushes the manifest list by digest, manifest writes the release
+# manifest, sign signs and attests it once all of those passed, tag names it only after that, and
+# draft drafts a release a human publishes.
 # Resume a failed run with Re-run failed jobs, never Re-run all jobs, which would build and push a second image and ask for approval again.
 name: Release
 
@@ -28,6 +29,37 @@ env:
   PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
 
 jobs:
+  # The change list is looked up before anything is signed, so a failed lookup stops the release
+  # and the run's summary shows the list to whoever approves it. Its names are other people's
+  # text: they reach files only, never the log, where a line can be a workflow command.
+  notes:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # GitHub's generate-notes call asks for it; nothing is written
+      issues: read # the titles and labels of closed issues
+      pull-requests: read # which issues each pull request closed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Look up the changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+        run: scripts/release.sh changes "$REF_NAME" "$GITHUB_REPOSITORY" "$RUNNER_TEMP/changes.md"
+      - name: Show them in the run's summary
+        run: cat "$RUNNER_TEMP/changes.md" >> "$GITHUB_STEP_SUMMARY"
+      # Kept longer than the manifests, so an approval at the end of their day still finds it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-changes
+          path: ${{ runner.temp }}/changes.md
+          if-no-files-found: error
+          retention-days: 3
+
   build:
     name: build (${{ matrix.arch }})
     strategy:
@@ -204,7 +236,7 @@ jobs:
   # The only job bound to the release environment: it signs the manifest and attests the
   # image and the manifest files, and checks out and runs nothing from the repository.
   sign:
-    needs: [merge, manifest]
+    needs: [merge, manifest, notes]
     if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -315,7 +347,7 @@ jobs:
         run: scripts/release.sh tag-index "$IMAGE" "$REF_NAME" "$DIGEST"
 
   draft:
-    needs: [merge, sign, tag]
+    needs: [merge, notes, sign, tag]
     if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -330,6 +362,10 @@ jobs:
         with:
           name: manifest-signed
           path: ${{ runner.temp }}/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-changes
+          path: ${{ runner.temp }}/release
       - env:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ github.ref_name }}
@@ -340,7 +376,7 @@ jobs:
           version=$(scripts/release.sh version "$REF_NAME")
           # Attach only the manifest this tag and digest produced.
           jq -e --arg v "$version" --arg d "$DIGEST" '.version == $v and .digest == $d' "$RUNNER_TEMP/release/potluck-release.json"
-          scripts/release.sh notes "$REF_NAME" "$GITHUB_REPOSITORY" "$DIGEST" release-notes.md
+          scripts/release.sh notes "$REF_NAME" "$GITHUB_REPOSITORY" "$DIGEST" "$RUNNER_TEMP/release/changes.md" release-notes.md
           # A pre-release tag such as v1.0.0-rc.1 must never become the repository's Latest release.
           flags=(--draft --verify-tag)
           if [[ $REF_NAME == *-* ]]; then flags+=(--prerelease); fi

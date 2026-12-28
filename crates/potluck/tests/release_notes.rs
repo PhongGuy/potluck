@@ -51,29 +51,65 @@ fn repo_with(subjects: &[&str], tag: &str) -> tempfile::TempDir {
     dir
 }
 
-/// A `gh` stub that records its arguments and prints a canned generate-notes body.
-fn stub_gh(dir: &Path) -> PathBuf {
-    let path = dir.join("gh");
+/// The generate-notes body the stub prints: one pull request, which closed two issues.
+const GENERATED: &str = "## What's Changed\n* Add thing by @someone in https://github.com/PhongGuy/potluck/pull/1\n\n## New Contributors\n* @someone made their first contribution in https://github.com/PhongGuy/potluck/pull/1\n\n\n**Full Changelog**: x\n";
+
+/// The issue lookup's reply for that pull request, whose body names issue 7 in a heading.
+const ISSUES: &str = r###"{"data":{"repository":{"p1":{"body":"## Teams load faster (#7)","closingIssuesReferences":{"totalCount":2,"nodes":[
+{"number":3,"title":"Old title","state":"CLOSED","stateReason":"COMPLETED","repository":{"nameWithOwner":"PhongGuy/potluck"},"labels":{"nodes":[]}},
+{"number":7,"title":"Teams are slow","state":"CLOSED","stateReason":"COMPLETED","repository":{"nameWithOwner":"PhongGuy/potluck"},"labels":{"nodes":[]}}]}}}}}"###;
+
+/// Put a `gh` stub in `dir` that logs its arguments and repository, and answers generate-notes
+/// with `generated` and the issue lookup with `issues`; an empty `issues` fails the lookup.
+fn stub_gh(dir: &Path, generated: &str, issues: &str) {
+    fs::write(dir.join("generated"), generated).unwrap();
+    fs::write(dir.join("issues"), issues).unwrap();
     crate::common::write_script(
-        &path,
-        "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" > \"$(dirname \"$0\")/gh-args\"\n\
-         printf \"## What's Changed\\n* Add thing by @someone in #1\\n\\n\\n**Full Changelog**: x\\n\"\n",
+        &dir.join("gh"),
+        "#!/usr/bin/env bash\nhere=$(dirname \"$0\")\n\
+         printf '%s\\n' \"$* GH_REPO=${GH_REPO:-}\" >> \"$here/gh-args\"\n\
+         [[ $2 == graphql ]] || exec cat \"$here/generated\"\n\
+         [[ -s $here/issues ]] || { echo 'gh: HTTP 502' >&2; exit 1; }\n\
+         cat \"$here/issues\"\n",
     );
-    path
+}
+
+/// Run `release.sh changes` for `tag` with the stub first on PATH, writing `changes.md`.
+fn changes(repo: &Path, tag: &str) -> Output {
+    let path = format!("{}:{}", repo.display(), std::env::var("PATH").unwrap());
+    Command::new(script())
+        .current_dir(repo)
+        .env("PATH", path)
+        .args(["changes", tag, "PhongGuy/potluck", "changes.md"])
+        .output()
+        .unwrap()
+}
+
+/// The notes for `tag` from `changes` and then `notes`, which gets no `gh` that answers.
+fn notes_attested(repo: &Path, tag: &str, attested: bool) -> (Output, String) {
+    stub_gh(repo, GENERATED, ISSUES);
+    let out = changes(repo, tag);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut cmd = Command::new(script());
+    cmd.current_dir(repo).env_remove("ATTESTED");
+    if attested {
+        cmd.env("ATTESTED", "true");
+    }
+    let out = cmd
+        .args(["notes", tag, "PhongGuy/potluck", DIGEST])
+        .args(["changes.md", "notes.md"])
+        .output()
+        .unwrap();
+    let text = fs::read_to_string(repo.join("notes.md")).unwrap_or_default();
+    (out, text)
 }
 
 fn notes(repo: &Path, tag: &str) -> (Output, String) {
-    let out_file = repo.join("notes.md");
-    let gh = stub_gh(repo);
-    let out = Command::new(script())
-        .current_dir(repo)
-        .env("GH", &gh)
-        .args(["notes", tag, "PhongGuy/potluck", DIGEST])
-        .arg(&out_file)
-        .output()
-        .unwrap();
-    let text = fs::read_to_string(&out_file).unwrap_or_default();
-    (out, text)
+    notes_attested(repo, tag, false)
 }
 
 fn heading_order(text: &str) -> Vec<&str> {
@@ -156,12 +192,18 @@ fn notes_follow_the_layout_and_count_user_facing_changes() {
         heading_order(&text),
         [
             "## What's Changed",
+            "## New Contributors",
             "## Downloads",
             "## Before you install",
             "## Updates"
         ]
     );
-    assert!(text.contains("* Add thing by @someone in #1\n"), "{text}");
+    assert!(
+        text.contains(
+            "* Add thing by @someone in https://github.com/PhongGuy/potluck/pull/1\n  - Teams load faster #7\n  - Old title #3\n\n## New Contributors\n"
+        ),
+        "{text}"
+    );
     assert_eq!(text.matches("## What's Changed").count(), 1);
     assert!(text.contains(
         "**Full Changelog**: https://github.com/PhongGuy/potluck/compare/v0.1.0...v0.2.0\n"
@@ -180,27 +222,18 @@ fn notes_follow_the_layout_and_count_user_facing_changes() {
         args.contains("tag_name=v0.2.0") && args.contains("previous_tag_name=v0.1.0"),
         "{args}"
     );
+    assert!(args.contains("GH_REPO=PhongGuy/potluck"), "{args}");
 }
 
 #[test]
 fn the_attestation_check_appears_only_when_attested() {
     let dir = repo_with(&["feat: x"], "v0.2.0");
-    let gh = stub_gh(dir.path());
-    let out_file = dir.path().join("attested.md");
-    let out = Command::new(script())
-        .current_dir(dir.path())
-        .env("GH", &gh)
-        .env("ATTESTED", "true")
-        .args(["notes", "v0.2.0", "PhongGuy/potluck", DIGEST])
-        .arg(&out_file)
-        .output()
-        .unwrap();
+    let (out, text) = notes_attested(dir.path(), "v0.2.0", true);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let text = fs::read_to_string(&out_file).unwrap();
     assert!(
         text.contains(&format!(
             "`gh attestation verify oci://{IMAGE}:v0.2.0 --repo PhongGuy/potluck`"
@@ -214,26 +247,12 @@ fn attested_notes_name_the_manifest_file_check_and_unattested_notes_name_none() 
     const FILES: &str = "Check the signed release manifest the same way with `gh attestation verify potluck-release.json --repo PhongGuy/potluck` and `gh attestation verify potluck-release.json.sig --repo PhongGuy/potluck`.";
     for attested in [true, false] {
         let dir = repo_with(&["feat: x"], "v0.2.0");
-        let gh = stub_gh(dir.path());
-        let out_file = dir.path().join("notes-out.md");
-        let mut cmd = Command::new(script());
-        cmd.current_dir(dir.path())
-            .env("GH", &gh)
-            .env_remove("ATTESTED");
-        if attested {
-            cmd.env("ATTESTED", "true");
-        }
-        let out = cmd
-            .args(["notes", "v0.2.0", "PhongGuy/potluck", DIGEST])
-            .arg(&out_file)
-            .output()
-            .unwrap();
+        let (out, text) = notes_attested(dir.path(), "v0.2.0", attested);
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let text = fs::read_to_string(&out_file).unwrap();
         if attested {
             assert!(text.lines().any(|l| l == FILES), "{text}");
         } else {
@@ -283,18 +302,101 @@ fn a_pre_release_tag_is_never_the_previous_release() {
 }
 
 #[test]
-fn an_empty_generate_notes_reply_fails() {
-    let dir = repo_with(&["feat: x"], "v0.2.0");
-    let gh = dir.path().join("gh");
-    crate::common::write_script(&gh, "#!/usr/bin/env bash\nexit 0\n");
-    let out = Command::new(script())
-        .current_dir(dir.path())
-        .env("GH", &gh)
-        .args(["notes", "v0.2.0", "PhongGuy/potluck", DIGEST, "notes.md"])
+fn a_failed_lookup_fails_changes_and_writes_nothing() {
+    for (generated, issues, message) in [("", ISSUES, "generate-notes"), (GENERATED, "", "502")] {
+        let dir = repo_with(&["feat: x"], "v0.2.0");
+        stub_gh(dir.path(), generated, issues);
+        let out = changes(dir.path(), "v0.2.0");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(!dir.path().join("changes.md").exists(), "{message}");
+    }
+}
+
+/// Without the full history a release would pass for the first one and list every change ever made.
+#[test]
+fn a_missing_tag_or_a_shallow_clone_is_not_taken_for_a_first_release() {
+    let full = repo_with(&["feat: x"], "v0.2.0");
+    let shallow = tempfile::tempdir().unwrap();
+    git(
+        shallow.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth=1",
+            "--branch=v0.2.0",
+            &format!("file://{}", full.path().display()),
+            ".",
+        ],
+    );
+    for (repo, tag) in [(full.path(), "v0.3.0"), (shallow.path(), "v0.2.0")] {
+        stub_gh(repo, GENERATED, ISSUES);
+        let out = changes(repo, tag);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{tag}: {stderr}");
+        assert!(stderr.contains("full history"), "{stderr}");
+        assert!(!repo.join("changes.md").exists(), "{tag}");
+
+        fs::write(repo.join("changes.md"), "* x\n").unwrap();
+        let args = [
+            "notes",
+            tag,
+            "PhongGuy/potluck",
+            DIGEST,
+            "changes.md",
+            "notes.md",
+        ];
+        assert_eq!(release_sh(repo, &args).status.code(), Some(1), "{tag}");
+        assert!(!repo.join("notes.md").exists(), "{tag}");
+    }
+}
+
+#[test]
+fn notes_refuse_a_missing_change_list_and_call_an_empty_one_maintenance() {
+    let dir = repo_with(&["chore: x"], "v0.2.0");
+    let args = [
+        "notes",
+        "v0.2.0",
+        "PhongGuy/potluck",
+        DIGEST,
+        "changes.md",
+        "notes.md",
+    ];
+    let out = release_sh(dir.path(), &args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("changes.md"), "{stderr}");
+    assert!(!dir.path().join("notes.md").exists());
+
+    // Every merged pull request can carry a label the notes leave out.
+    stub_gh(
+        dir.path(),
+        "<!-- Release notes generated using configuration in .github/release.yml at main -->\n\n## What's Changed\n\n**Full Changelog**: x\n",
+        "",
+    );
+    assert!(changes(dir.path(), "v0.2.0").status.success());
+    assert!(release_sh(dir.path(), &args).status.success());
+    let text = fs::read_to_string(dir.path().join("notes.md")).unwrap();
+    assert!(
+        text.contains("## What's Changed\n\n- Maintenance only.\n"),
+        "{text}"
+    );
+}
+
+/// The script and its test are shared with the other apps, so the test stays in shell.
+#[test]
+fn the_shared_issue_list_script_passes_its_own_tests() {
+    let out = Command::new("bash")
+        .arg(repo_root().join("scripts/tests/release-issues-test.sh"))
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("generate-notes"));
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

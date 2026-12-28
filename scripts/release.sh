@@ -194,35 +194,68 @@ notes_intro() {
 
 # GitHub's list of the pull requests merged into TAG in REPO since PREV (or since
 # the start, when PREV is empty), without the heading and changelog link the
-# notes add themselves. A failed or empty reply fails, so no draft loses its list.
+# notes add themselves, and with the issues listed under a pull request that closed
+# several. A failed or empty reply fails, so no draft loses its list.
 generated_changes() {
   local tag=$1 repo=$2 prev=$3 body
   local args=(api "repos/$repo/releases/generate-notes" -f "tag_name=$tag")
   [[ -z $prev ]] || args+=(-f "previous_tag_name=$prev")
-  if ! body=$("${GH:-gh}" "${args[@]}" --jq .body) || [[ -z $body ]]; then
+  if ! body=$(gh "${args[@]}" --jq .body) || [[ -z $body ]]; then
     echo "release.sh: gh api generate-notes gave no release notes for $tag in $repo" >&2
     return 1
   fi
+  # Before the sed: the script reads the headings to tell New Contributors apart.
+  body=$(GH_REPO=$repo "$(dirname "$0")/release-issues.sh" <<<"$body") || return 1
   printf '%s\n' "$body" |
-    sed -e "/^## What's Changed\$/d" -e '/^\*\*Full Changelog\*\*/d' |
+    sed -e '/^<!-- Release notes generated /d' -e "/^## What's Changed\$/d" -e '/^\*\*Full Changelog\*\*/d' |
     awk 'NF { for (; blank > 0; blank--) print ""; print; seen = 1; next } seen { blank++ }'
 }
 
-# Write OUT, the draft notes for TAG in REPO (owner/name) whose image index is
-# DIGEST: the intro, What's Changed since the previous vX.Y.Z tag, the image to
-# pull, and the install and update notes. Runs in the repository, which needs
-# full history and tags. The attestation checks are named only when ATTESTED=true.
-release_notes() {
-  local tag=$1 repo=$2 digest=$3 out=$4
-  local prev="" range=$tag first=true subjects changes feats fixes
+# Print the vX.Y.Z tag before TAG, or nothing for a first release. A pre-release
+# tag (v1.0.0-rc.1) is never the base of a release. Missing history fails, since
+# it would make any release look like the first.
+previous_tag() {
+  local parent tags
+  if ! git rev-parse -q --verify "$1^{commit}" >/dev/null ||
+    [[ $(git rev-parse --is-shallow-repository) != false ]]; then
+    echo "release.sh: finding the release before $1 needs that tag and the full history" >&2
+    return 1
+  fi
+  parent=$(git rev-parse -q --verify "$1^") || return 0
+  tags=$(git tag --list 'v*' --merged "$parent") || return 1
+  grep -q '^v[^-]*$' <<<"$tags" || return 0
+  git describe --tags --abbrev=0 --match 'v*' --exclude 'v*-*' "$parent"
+}
+
+# Write OUT, the change list for TAG in REPO (owner/name) that release_notes takes;
+# empty when every pull request is housekeeping. A failed lookup writes nothing.
+release_changes() {
+  local tag=$1 repo=$2 out=$3 prev changes
   tag_version "$tag" >/dev/null || return 1
-  # A pre-release tag (v1.0.0-rc.1) is never the base of a release.
-  if prev=$(git describe --tags --abbrev=0 --match 'v*' --exclude 'v*-*' "$tag^" 2>/dev/null); then
+  prev=$(previous_tag "$tag") || return 1
+  changes=$(generated_changes "$tag" "$repo" "$prev") || return 1
+  if [[ -n $changes ]]; then printf '%s\n' "$changes"; fi >"$out"
+}
+
+# Write OUT, the draft notes for TAG in REPO (owner/name) whose image index is
+# DIGEST: the intro, the change list in the file CHANGES, the image to pull, and
+# the install and update notes. Runs in the repository, which needs full history
+# and tags. The attestation checks are named only when ATTESTED=true.
+release_notes() {
+  local tag=$1 repo=$2 digest=$3 changes_file=$4 out=$5
+  local prev range=$tag first=true subjects changes feats fixes
+  tag_version "$tag" >/dev/null || return 1
+  if [[ ! -f $changes_file ]]; then
+    echo "release.sh: no change list at $changes_file" >&2
+    return 1
+  fi
+  changes=$(<"$changes_file") || return 1
+  prev=$(previous_tag "$tag") || return 1
+  if [[ -n $prev ]]; then
     range=$prev..$tag
     first=false
   fi
   subjects=$(change_subjects "$range") || return 1
-  changes=$(generated_changes "$tag" "$repo" "$prev") || return 1
   feats=$(printf '%s\n' "$subjects" | grep -c '^feat	' || true)
   fixes=$(printf '%s\n' "$subjects" | grep -c '^fix	' || true)
   {
@@ -279,7 +312,7 @@ NOTES
 }
 
 usage() {
-  echo "usage: release.sh version TAG | check-version TAG [CARGO_TOML] | manifest TAG DIGEST OUT | push-index IMAGE TAG DIGEST... | tag-index IMAGE TAG DIGEST | notes TAG REPO DIGEST OUT" >&2
+  echo "usage: release.sh version TAG | check-version TAG [CARGO_TOML] | manifest TAG DIGEST OUT | push-index IMAGE TAG DIGEST... | tag-index IMAGE TAG DIGEST | changes TAG REPO OUT | notes TAG REPO DIGEST CHANGES OUT" >&2
   exit 2
 }
 
@@ -307,9 +340,13 @@ main() {
       workdir
       tag_index "$2" "$3" "$4" || exit 1
       ;;
+    changes)
+      (($# == 4)) || usage
+      release_changes "$2" "$3" "$4" || exit 1
+      ;;
     notes)
-      (($# == 5)) || usage
-      release_notes "$2" "$3" "$4" "$5"
+      (($# == 6)) || usage
+      release_notes "${@:2}" || exit 1
       ;;
     *) usage ;;
   esac

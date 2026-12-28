@@ -187,16 +187,18 @@ fn merge_pushes_the_index_by_digest_only_through_the_script() {
 }
 
 #[test]
-fn the_six_jobs_run_in_order_and_sign_is_the_release_job() {
+fn the_seven_jobs_run_in_order_and_sign_is_the_release_job() {
     let jobs = release();
     let names: Vec<&str> = jobs.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(
         names,
-        ["build", "merge", "manifest", "sign", "tag", "draft"]
+        [
+            "notes", "build", "merge", "manifest", "sign", "tag", "draft"
+        ]
     );
     let sign = job(&jobs, "sign");
     for needle in [
-        "needs: [merge, manifest]",
+        "needs: [merge, manifest, notes]",
         "if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}",
         "environment: release",
         "id-token: write",
@@ -270,16 +272,65 @@ fn tag_runs_after_sign_with_only_the_package_token() {
 }
 
 #[test]
+fn notes_looks_the_changes_up_before_signing_with_only_the_tokens_it_needs() {
+    let jobs = release();
+    let notes = job(&jobs, "notes");
+    for needle in [
+        "if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}",
+        "fetch-depth: 0",
+        "persist-credentials: false",
+    ] {
+        assert!(notes.contains(needle), "notes lacks {needle:?}");
+    }
+    // Waiting on nothing, a failed lookup shows before the images finish building.
+    for forbidden in ["needs:", "environment:", "secrets.", "always()"] {
+        assert!(!notes.contains(forbidden), "notes has {forbidden:?}");
+    }
+    let permissions: Vec<&str> = notes
+        .lines()
+        .skip_while(|l| *l != "    permissions:")
+        .skip(1)
+        .take_while(|l| l.starts_with("      "))
+        .map(|l| l.split('#').next().unwrap().trim())
+        .collect();
+    assert_eq!(
+        permissions,
+        ["contents: write", "issues: read", "pull-requests: read"]
+    );
+    let lookup = step(notes, "scripts/release.sh changes");
+    assert!(lookup.contains("GH_TOKEN: ${{ github.token }}"), "{lookup}");
+    assert_eq!(notes.matches("GH_TOKEN").count(), 1, "{notes}");
+    let run = &lookup[lookup.find("run: ").expect("no run")..];
+    assert!(!run.contains("${{"), "{run}");
+    // Strangers name issues, and a `::` line on stdout would be a workflow command.
+    let summary = step(notes, "GITHUB_STEP_SUMMARY");
+    assert!(
+        summary.contains("cat \"$RUNNER_TEMP/changes.md\" >> \"$GITHUB_STEP_SUMMARY\""),
+        "{summary}"
+    );
+    // Outlives both one-day manifest artifacts, so a late approval still finds it.
+    let upload = step(notes, "name: release-changes");
+    for needle in [
+        "path: ${{ runner.temp }}/changes.md\n",
+        "if-no-files-found: error",
+        "retention-days: 3\n",
+    ] {
+        assert!(upload.contains(needle), "{upload}");
+    }
+}
+
+#[test]
 fn draft_writes_notes_with_the_script_attaches_the_signed_manifest_and_only_drafts() {
     let jobs = release();
     let draft = job(&jobs, "draft");
     for needle in [
-        "needs: [merge, sign, tag]",
+        "needs: [merge, notes, sign, tag]",
+        "name: release-changes",
         "if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}",
         "ATTESTED: ${{ needs.sign.outputs.attested }}",
         "fetch-depth: 0",
         "[[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]",
-        "scripts/release.sh notes",
+        "scripts/release.sh notes \"$REF_NAME\" \"$GITHUB_REPOSITORY\" \"$DIGEST\" \"$RUNNER_TEMP/release/changes.md\" release-notes.md",
         "--draft --verify-tag",
         "contents: write",
         "name: manifest-signed",
@@ -288,6 +339,11 @@ fn draft_writes_notes_with_the_script_attaches_the_signed_manifest_and_only_draf
     ] {
         assert!(draft.contains(needle), "draft lacks {needle:?}");
     }
+    let download = step(draft, "name: release-changes");
+    assert!(
+        download.contains("path: ${{ runner.temp }}/release\n"),
+        "{download}"
+    );
     // Without always(), a failed or skipped sign leaves no draft behind it.
     assert!(
         !draft.contains("always()"),

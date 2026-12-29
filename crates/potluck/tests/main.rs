@@ -121,5 +121,6 @@ mod update_verify;
 mod users;
 mod users_patch;
 mod workflows;
+mod workspace_replacement;
 mod workspaces;
 mod workspaces_read;

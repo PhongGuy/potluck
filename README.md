@@ -289,6 +289,43 @@ A restore does not reach the clones people already have. Anyone who synced after
 
 After a restore or any manual change to the volume, the server logs a warning at startup for each workspace that has no repository under `/data/repos` and each repository there that has no workspace. It repairs nothing, so fix or remove what it names by hand.
 
+## Removing something for good
+
+Rewriting a workspace's history and force-pushing it does not keep the removed content out. Every other clone still has the old commits, and the next merge or rebase from one of them pushes the content back, without a warning. The server also keeps the old commits, possibly for as long as the workspace exists, and gives them to anyone with read access who asks for one by its id. To remove something for good, move the cleaned history to a new workspace and delete the old one:
+
+1. Replace the secret, if it is one. Anyone who could read the workspace may already have a copy, and nothing below changes that.
+2. Stop pushes: set every write grant on the workspace, for users and teams, to read. Workspace admins and server admins can still push, so ask them not to.
+
+   ```sh
+   podman exec potluck potluck admin grant list core/api
+   podman exec potluck potluck admin grant set core/api user bob read
+   podman exec potluck potluck admin grant set core/api team core read
+   ```
+
+3. Have people save work they have not pushed as plain files outside their clone, not as commits.
+4. Clean the history in a bare clone. It has every branch and tag of the workspace, while a normal clone has only one branch of its own, and the others would be lost in step 6. Remove the content from every branch and tag, or delete the ones you no longer want. Check the result yourself, old commits and commit messages included: the push check looks only at the files each imported branch and tag ends with.
+
+   ```sh
+   git clone --bare <public URL>/git/core/api
+   ```
+
+5. Create an empty workspace under a new name, with the kind and default branch of the old one, and make the person who pushes its admin. Then push from the bare clone. Do not reuse the old name later, because old clones would then reach the new workspace.
+
+   ```sh
+   podman exec potluck potluck admin workspace create core api-2 --kind apinata --default-branch main --import
+   podman exec potluck potluck admin grant set core/api-2 user alice admin
+   git push <public URL>/git/core/api-2 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+   ```
+
+6. Check that the new workspace lists every branch and tag you want to keep, because the next command deletes the only other copy on the server. Then delete the old workspace with its repository. If that answers `repository could not be removed`, the workspace is gone but its files are not: delete `/data/repos/core/api.git` in the volume by hand.
+
+   ```sh
+   git ls-remote <public URL>/git/core/api-2
+   podman exec potluck potluck admin workspace delete core/api
+   ```
+
+7. Give people their grants on the new workspace. Have everyone connect to it with a fresh clone and delete their old one, and delete the bare clone from step 4, which can still hold the content. Older backups and snapshots of the volume still hold the content, so delete them or guard them as you would the secret.
+
 ## Verifying the image
 
 Each release's notes give the image's digest (`sha256:...`). Pin that digest to know exactly what you run, with podman:

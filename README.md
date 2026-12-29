@@ -285,6 +285,8 @@ podman volume import potluck-data potluck-data.tar
 systemctl --user start potluck
 ```
 
+A restore does not reach the clones people already have. Anyone who synced after the backup was made is ahead of the restored server, and to git those newer commits look like work that was never pushed. The next push from such a clone puts them back, along with anything the restore was meant to undo. An app may notice that the history went backwards and hold the newer commits back instead; whoever still has them then has to push what the team wants to keep. If the restore is meant to undo something, have everyone make a fresh clone before they push again, keeping the old folder until any work of their own is moved over.
+
 After a restore or any manual change to the volume, the server logs a warning at startup for each workspace that has no repository under `/data/repos` and each repository there that has no workspace. It repairs nothing, so fix or remove what it names by hand.
 
 ## Verifying the image

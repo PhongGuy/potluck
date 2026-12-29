@@ -8,7 +8,8 @@ use reqwest::Method;
 use serde_json::json;
 
 use crate::common::{
-    api_admin, api_team, api_user, api_workspace, call, failed, full_server, git, ok, write_script,
+    api_admin, api_team, api_user, api_workspace, call, failed, full_server, git, ok, repo_path,
+    write_script,
 };
 
 /// Runs git in `cwd` under `home` with `token`.
@@ -62,8 +63,13 @@ async fn replacing_a_workspace_keeps_removed_content_out() {
     let work = clone(&home, &root, &old, "work");
     let dropped = commit(&home, &work, "leak.txt", "hunter2\n");
     ok(run(&home, &work, &root, &["push", "-q", "origin", "main"]));
+    ok(run(
+        &home,
+        &work,
+        &root,
+        &["push", "-q", "origin", "HEAD~1:refs/heads/side"],
+    ));
     let stale = clone(&home, &bob, &old, "stale");
-
     ok(fetch_by_id(&home, &bob, &old, &dropped, "from-old"));
 
     // Frozen to read, bob cannot push while the history is cleaned.
@@ -72,20 +78,34 @@ async fn replacing_a_workspace_keeps_removed_content_out() {
     let said = failed(run(&home, &stale, &bob, &["push", "origin", "main"]));
     assert!(said.contains("403"), "{said}");
 
-    // The cleaned history goes to a new, empty workspace, and the old one is deleted.
-    ok(git(
+    // Cleaned in a bare clone, every branch goes to a new, empty workspace.
+    ok(run(
         &home,
-        Some(&work),
-        None,
-        &["reset", "-q", "--hard", "HEAD~1"],
+        &home,
+        &root,
+        &["clone", "-q", "--bare", &old, "clean.git"],
     ));
-    commit(&home, &work, "kept.txt", "kept\n");
+    let clean = home.join("clean.git");
+    let main = ["update-ref", "refs/heads/main", "refs/heads/side"];
+    ok(git(&home, Some(&clean), None, &main));
     api_workspace(&server.api(""), &root, "core", "new", false).await;
-    ok(run(&home, &work, &root, &["push", "-q", &new, "main"]));
+    let refs = ["refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"];
+    let push = ["push", "-q", &new, refs[0], refs[1]];
+    ok(run(&home, &clean, &root, &push));
+    let listed = ok(run(&home, &home, &root, &["ls-remote", "--heads", &new]));
+    assert!(
+        listed.contains("refs/heads/main") && listed.contains("refs/heads/side"),
+        "{listed}"
+    );
     grant("new", "write").await;
+
+    // The old workspace goes, and its repository with it.
+    let repo = repo_path(server.dir.path(), "core", "old");
+    assert!(repo.exists());
     let url = server.api("/workspaces/core/old");
     let (status, _) = call(&url, Method::DELETE, Some(&root), None).await;
     assert_eq!(status, 204);
+    assert!(!repo.exists());
 
     // The stale clone reaches nothing, and the new workspace never held the commit.
     let said = failed(run(&home, &stale, &bob, &["push", "origin", "main"]));
@@ -95,7 +115,7 @@ async fn replacing_a_workspace_keeps_removed_content_out() {
 
     // Bob clones afresh and works on.
     let fresh = clone(&home, &bob, &new, "fresh");
-    assert!(fresh.join("kept.txt").exists() && !fresh.join("leak.txt").exists());
+    assert!(!fresh.join("leak.txt").exists());
     commit(&home, &fresh, "mine.txt", "mine\n");
     ok(run(&home, &fresh, &bob, &["push", "-q", "origin", "main"]));
 }

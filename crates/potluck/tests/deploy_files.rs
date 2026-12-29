@@ -225,6 +225,7 @@ fn the_readme_and_the_notices_name_the_image_the_proxy_and_the_git_licence() {
             "## Updating",
             "## Metrics",
             "## Backups",
+            "## Removing something for good",
             "## Verifying the image",
             "## Bind mounts",
             "## License",

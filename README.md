@@ -291,7 +291,7 @@ After a restore or any manual change to the volume, the server logs a warning at
 
 ## Removing something for good
 
-Rewriting a workspace's history and force-pushing it does not keep the removed content out. Every other clone still has the old commits, and the next merge or rebase from one of them pushes the content back, without a warning. The server itself also keeps the old commits for a while, and gives them to anyone with read access who asks for one by its id. To remove something for good, move the cleaned history to a new workspace and delete the old one:
+Rewriting a workspace's history and force-pushing it does not keep the removed content out. Every other clone still has the old commits, and the next merge or rebase from one of them pushes the content back, without a warning. The server also keeps the old commits, possibly for as long as the workspace exists, and gives them to anyone with read access who asks for one by its id. To remove something for good, move the cleaned history to a new workspace and delete the old one:
 
 1. Replace the secret, if it is one. Anyone who could read the workspace may already have a copy, and nothing below changes that.
 2. Stop pushes: set every write grant on the workspace, for users and teams, to read. Workspace admins and server admins can still push, so ask them not to.
@@ -324,7 +324,7 @@ Rewriting a workspace's history and force-pushing it does not keep the removed c
    podman exec potluck potluck admin workspace delete core/api
    ```
 
-7. Give people their grants on the new workspace. Have everyone connect to it with a fresh clone and delete their old one, and delete the bare clone from step 4, which can still hold the content. Older backups still hold the content, so delete them or guard them as you would the secret.
+7. Give people their grants on the new workspace. Have everyone connect to it with a fresh clone and delete their old one, and delete the bare clone from step 4, which can still hold the content. Older backups and snapshots of the volume still hold the content, so delete them or guard them as you would the secret.
 
 ## Verifying the image
 

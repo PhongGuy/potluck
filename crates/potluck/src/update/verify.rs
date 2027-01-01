@@ -50,8 +50,8 @@ struct Manifest {
     notes_url: String,
 }
 
-/// Verifies `signature` (the `.sig` file) over `manifest` with each key in turn, then parses and
-/// checks every field. Only verified bytes are parsed.
+/// Verifies `signature` (the `.sig` file) over `manifest` with the trusted key it names, then
+/// parses and checks every field. Only verified bytes are parsed.
 pub fn verify_release(
     keys: &TrustedKeys,
     manifest: &[u8],

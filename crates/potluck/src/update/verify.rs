@@ -5,7 +5,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 
-use super::{IMAGE, TrustedKeys, UpdateError};
+use super::{IMAGE, TrustedKeys, UpdateError, key_id};
 use crate::clock;
 
 /// A signed, well-formed release as the manifest describes it.
@@ -50,38 +50,33 @@ struct Manifest {
     notes_url: String,
 }
 
-/// Verifies `signature` (the `.sig` file) over `manifest` with each key in turn, then parses and
-/// checks every field. Only verified bytes are parsed.
+/// Verifies `signature` (the `.sig` file) over `manifest` with the trusted key it names, then
+/// parses and checks every field. Only verified bytes are parsed.
 pub fn verify_release(
     keys: &TrustedKeys,
     manifest: &[u8],
     signature: &[u8],
 ) -> Result<Release, UpdateError> {
-    let sig = decode_signature(signature).ok_or(UpdateError::SignatureFormat)?;
-    // A key whose id differs from the signature's is skipped; the first key that owns the id
-    // decides, and a legacy (non-prehashed) signature is refused like a bad one.
-    let mut verified = false;
-    for (_, key) in &keys.keys {
-        match key.verify(manifest, &sig, false) {
-            Ok(()) => {
-                verified = true;
-                break;
-            }
-            Err(minisign_verify::Error::UnexpectedKeyId) => {}
-            Err(_) => return Err(UpdateError::BadSignature),
-        }
-    }
-    if !verified {
-        return Err(UpdateError::UnknownKey);
-    }
+    let (id, sig) = decode_signature(signature).ok_or(UpdateError::SignatureFormat)?;
+    // The first key that owns the signature's id decides, whatever its algorithm: `verify`
+    // compares algorithms before ids, so asking a key that is not the owner proves nothing.
+    // A legacy (non-prehashed) signature is refused like a bad one.
+    let (_, key) = keys
+        .keys
+        .iter()
+        .find(|(owner, _)| *owner == id)
+        .ok_or(UpdateError::UnknownKey)?;
+    key.verify(manifest, &sig, false)
+        .map_err(|_| UpdateError::BadSignature)?;
     parse_manifest(manifest)
 }
 
-// The `.sig` file is the minisign signature box, base64-encoded on one line.
-fn decode_signature(signature: &[u8]) -> Option<minisign_verify::Signature> {
+// The `.sig` file is the minisign signature box, base64-encoded on one line; with its key id.
+fn decode_signature(signature: &[u8]) -> Option<(String, minisign_verify::Signature)> {
     let bytes = STANDARD.decode(signature.trim_ascii()).ok()?;
     let text = String::from_utf8(bytes).ok()?;
-    minisign_verify::Signature::decode(&text).ok()
+    let sig = minisign_verify::Signature::decode(&text).ok()?;
+    Some((key_id(&text)?, sig))
 }
 
 fn parse_manifest(bytes: &[u8]) -> Result<Release, UpdateError> {

@@ -1,6 +1,8 @@
 //! Verifying a fetched release: the minisign signature against the trusted keys, then every
 //! manifest field.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use potluck::update::{Release, TrustedKeys, UpdateError, verify_release};
 use serde_json::{Value, json};
 
@@ -42,6 +44,26 @@ fn any_listed_key_may_sign() {
 }
 
 #[test]
+fn either_key_of_a_list_with_two_algorithms_may_sign() {
+    let (pq, ed) = (TestKey::post_quantum(), TestKey::new());
+    let body = manifest("1.2.0");
+    let signatures = [pq.sign(&body), ed.sign(&body)];
+    let stranger = TestKey::new().sign(&body);
+    for (first, second) in [(&pq, &ed), (&ed, &pq)] {
+        let list = format!("{}\n{}\n", first.keys_line(), second.keys_line());
+        let keys = TrustedKeys::parse(&list).unwrap();
+        for sig in &signatures {
+            let found = verify_release(&keys, &body, sig);
+            assert!(found.is_ok(), "{found:?}");
+            let changed = verify_release(&keys, &manifest("9.9.9"), sig);
+            assert_eq!(changed, Err(UpdateError::BadSignature));
+        }
+        let unknown = verify_release(&keys, &body, &stranger);
+        assert_eq!(unknown, Err(UpdateError::UnknownKey));
+    }
+}
+
+#[test]
 fn a_key_not_in_the_list_is_an_unknown_key() {
     let (trusted, other) = (TestKey::new(), TestKey::new());
     let body = manifest("1.2.0");
@@ -58,6 +80,29 @@ fn changed_bytes_do_not_verify() {
     assert_eq!(
         verify_release(&key.trusted(), &manifest("9.9.9"), &sig),
         Err(UpdateError::BadSignature)
+    );
+}
+
+/// minisign's published test vectors: one key's signatures over `test`, legacy and prehashed.
+/// The prehashed one gets as far as the manifest, so the legacy one is refused for its kind.
+#[test]
+fn a_legacy_signature_is_refused() {
+    let key = "untrusted comment: test\n\
+        RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n";
+    let keys = TrustedKeys::parse(&STANDARD.encode(key)).unwrap();
+    let legacy = "untrusted comment: signature from minisign secret key\n\
+        RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\n\
+        trusted comment: timestamp:1555779966\tfile:test\n\
+        QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==\n";
+    let prehashed = "untrusted comment: signature from minisign secret key\n\
+        RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
+        trusted comment: timestamp:1556193335\tfile:test\n\
+        y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==\n";
+    let check = |sig: &str| verify_release(&keys, b"test", STANDARD.encode(sig).as_bytes());
+    assert_eq!(check(legacy), Err(UpdateError::BadSignature));
+    assert_eq!(
+        check(prehashed),
+        Err(UpdateError::Manifest { field: "json" })
     );
 }
 

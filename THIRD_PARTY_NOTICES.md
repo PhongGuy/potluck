@@ -72,7 +72,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2021-2026 The RustCrypto Project Developers
 - `arraydeque` 0.5.1: MIT/Apache-2.0
   - Copyright (c) 2018 Andy Lok <andylokandy@hotmail.com>
-- `async-compression` 0.4.54: MIT OR Apache-2.0
+- `async-compression` 0.4.56: MIT OR Apache-2.0
   - Copyright (c) 2018 the rustasync developers
 - `atomic-waker` 1.1.2: Apache-2.0 OR MIT
   - Copyright (c) 2016 Alex Crichton
@@ -134,7 +134,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2022-2026 The RustCrypto Project Developers
 - `colorchoice` 1.0.5: MIT OR Apache-2.0
   - Copyright (c) Individual contributors
-- `compression-codecs` 0.4.49: MIT OR Apache-2.0
+- `compression-codecs` 0.4.52: MIT OR Apache-2.0
   - Copyright (c) 2018 the rustasync developers
 - `compression-core` 0.4.34: MIT OR Apache-2.0
   - Copyright (c) 2018 the rustasync developers
@@ -231,7 +231,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
 - `getrandom` 0.2.17: MIT OR Apache-2.0
   - Copyright (c) 2014 The Rust Project Developers
   - Copyright (c) 2018-2024 The rust-random Project Developers
-- `getrandom` 0.4.3: MIT OR Apache-2.0
+- `getrandom` 0.4.4: MIT OR Apache-2.0
   - Copyright (c) 2014 The Rust Project Developers
   - Copyright (c) 2018-2026 The rust-random Project Developers
 - `group` 0.14.0: MIT/Apache-2.0
@@ -287,7 +287,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2013-2025 The rust-url developers
 - `indexmap` 2.14.2: Apache-2.0 OR MIT
   - Copyright (c) 2016--2017
-- `ipnet` 2.12.2: MIT OR Apache-2.0
+- `ipnet` 2.12.3: MIT OR Apache-2.0
   - Copyright 2017 Juniper Networks, Inc.
 - `is_terminal_polyfill` 1.70.2: MIT OR Apache-2.0
   - Copyright (c) Individual contributors
@@ -295,13 +295,13 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2015
 - `itoa` 1.0.19: MIT OR Apache-2.0
   - Authors: David Tolnay <dtolnay@gmail.com>
-- `jiff-core` 1.0.1: Unlicense OR MIT
+- `jiff-core` 1.1.2: Unlicense OR MIT
   - Copyright (c) 2015 Andrew Gallant
-- `jiff` 1.0.2: Unlicense OR MIT
+- `jiff` 1.1.1: Unlicense OR MIT
   - Copyright (c) 2015 Andrew Gallant
 - `lazy_static` 1.5.1: MIT OR Apache-2.0
   - Authors: Marvin Löbel <loebel.marvin@gmail.com>
-- `libc` 0.2.191: MIT OR Apache-2.0
+- `libc` 0.2.192: MIT OR Apache-2.0
   - Copyright (c) The Rust Project Developers
 - `libm` 0.2.16: MIT
   - Copyright (c) 2018 Jorge Aparicio
@@ -313,7 +313,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright © 2005-2020 Rich Felker, et al.
   - Copyright © 2008 Stephen L. Moshier or
   - Copyright © 2017-2018 Arm Limited
-- `libsqlite3-sys` 0.40.0: MIT
+- `libsqlite3-sys` 0.41.0: MIT
   - Copyright (c) 2014 The rusqlite developers
 - `libyaml-rs` 0.3.0: MIT
   - Authors: David Tolnay <dtolnay@gmail.com>, YAML Organization <noreply@yaml.org>
@@ -334,10 +334,10 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2015 Andrew Gallant
 - `mime` 0.3.18: MIT OR Apache-2.0
   - Copyright (c) 2014 Sean McArthur
-- `minisign-verify` 0.3.0: MIT
+- `minisign-verify` 0.3.2: MIT
   - Copyright (c) 2006-2009 Graydon Hoare
   - Copyright (c) 2009-2013 Mozilla Foundation
-  - Copyright (c) 2019-2025 Frank Denis
+  - Copyright (c) 2019-2026 Frank Denis
 - `miniz_oxide` 0.9.1: MIT OR Zlib OR Apache-2.0
   - Copyright (c) 2017 Frommi
   - Copyright (c) 2017-2024 oyvindln
@@ -435,9 +435,9 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright 2018-2022 RustCrypto Developers
 - `rsa` 0.9.10: MIT OR Apache-2.0
   - Authors: RustCrypto Developers, dignifiedquire <dignifiedquire@gmail.com>
-- `rusqlite` 0.43.0: MIT
+- `rusqlite` 0.44.0: MIT
   - Copyright (c) 2014 The rusqlite developers
-- `rustix` 1.1.6: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+- `rustix` 1.1.7: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
   - Copyrights in the `rustix` project are retained by their contributors.
 - `rustls-native-certs` 0.8.5: Apache-2.0 OR ISC OR MIT
   - Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -483,7 +483,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2006-2009 Graydon Hoare
   - Copyright (c) 2009-2013 Mozilla Foundation
   - Copyright (c) 2016 Artyom Pavlov
-- `sha2` 0.11.1: MIT OR Apache-2.0
+- `sha2` 0.11.3: MIT OR Apache-2.0
   - Copyright (c) 2006-2009 Graydon Hoare
   - Copyright (c) 2009-2013 Mozilla Foundation
   - Copyright (c) 2016 Artyom Pavlov
@@ -521,13 +521,13 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
 - `sync_wrapper` 1.0.2: Apache-2.0
   - Authors: Actyx AG <developer@actyx.io>
-- `tar` 0.4.46: MIT OR Apache-2.0
+- `tar` 0.4.47: MIT OR Apache-2.0
   - Copyright (c) The tar-rs Project Contributors
 - `tempfile` 3.27.0: MIT OR Apache-2.0
   - Copyright (c) 2015 Steven Allen
 - `thiserror` 1.0.69: MIT OR Apache-2.0
   - Authors: David Tolnay <dtolnay@gmail.com>
-- `thiserror` 2.0.21: MIT OR Apache-2.0
+- `thiserror` 2.0.27: MIT OR Apache-2.0
   - Authors: David Tolnay <dtolnay@gmail.com>
 - `thread_local` 1.1.10: MIT OR Apache-2.0
   - Copyright (c) 2016 The Rust Project Developers
@@ -538,7 +538,7 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright 2017 quininer kel
 - `tokio-util` 0.7.20: MIT
   - Copyright (c) Tokio Contributors
-- `tokio` 1.54.1: MIT
+- `tokio` 1.55.1: MIT
   - Copyright (c) Tokio Contributors
 - `toml_datetime` 1.1.3+spec-1.1.0: MIT OR Apache-2.0
   - Copyright (c) Individual contributors
@@ -564,9 +564,9 @@ The `potluck` binary links the Rust crates below, each under the licence shown. 
   - Copyright (c) 2019 Tokio Contributors
 - `tracing-log` 0.2.0: MIT
   - Copyright (c) 2019 Tokio Contributors
-- `tracing-subscriber` 0.3.23: MIT
+- `tracing-subscriber` 0.3.24: MIT
   - Copyright (c) 2019 Tokio Contributors
-- `tracing` 0.1.44: MIT
+- `tracing` 0.1.45: MIT
   - Copyright (c) 2019 Tokio Contributors
 - `try-lock` 0.2.5: MIT
   - Copyright (c) 2016 Alex Crichton

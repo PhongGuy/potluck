@@ -135,10 +135,11 @@ impl TrustedKeys {
     }
 }
 
-// minisign-verify exposes no key id, so it is read from the key line itself: bytes 2..10 after
-// the algorithm tag, stored little-endian and printed most significant byte first.
-fn key_id(pub_text: &str) -> Option<String> {
-    let bytes = STANDARD.decode(pub_text.lines().nth(1)?.trim()).ok()?;
+// minisign-verify exposes no key id, so it is read from the second line of a `.pub` text or a
+// signature box: bytes 2..10 after the algorithm tag, stored little-endian and printed most
+// significant byte first.
+fn key_id(text: &str) -> Option<String> {
+    let bytes = STANDARD.decode(text.lines().nth(1)?.trim()).ok()?;
     Some(
         bytes
             .get(2..10)?

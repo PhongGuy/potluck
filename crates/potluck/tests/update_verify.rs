@@ -42,6 +42,26 @@ fn any_listed_key_may_sign() {
 }
 
 #[test]
+fn either_key_of_a_list_with_two_algorithms_may_sign() {
+    let (pq, ed) = (TestKey::post_quantum(), TestKey::new());
+    let body = manifest("1.2.0");
+    let signatures = [pq.sign(&body), ed.sign(&body)];
+    let stranger = TestKey::new().sign(&body);
+    for (first, second) in [(&pq, &ed), (&ed, &pq)] {
+        let list = format!("{}\n{}\n", first.keys_line(), second.keys_line());
+        let keys = TrustedKeys::parse(&list).unwrap();
+        for sig in &signatures {
+            let found = verify_release(&keys, &body, sig);
+            assert!(found.is_ok(), "{found:?}");
+            let changed = verify_release(&keys, &manifest("9.9.9"), sig);
+            assert_eq!(changed, Err(UpdateError::BadSignature));
+        }
+        let unknown = verify_release(&keys, &body, &stranger);
+        assert_eq!(unknown, Err(UpdateError::UnknownKey));
+    }
+}
+
+#[test]
 fn a_key_not_in_the_list_is_an_unknown_key() {
     let (trusted, other) = (TestKey::new(), TestKey::new());
     let body = manifest("1.2.0");

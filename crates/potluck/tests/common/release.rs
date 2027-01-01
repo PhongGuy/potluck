@@ -36,8 +36,18 @@ pub struct TestKey {
 }
 
 impl TestKey {
+    /// An Ed25519 key, the kind releases are signed with.
     pub fn new() -> TestKey {
-        let pair = minisign::KeyPair::generate_unencrypted_keypair().expect("keypair");
+        TestKey::of(minisign::KeyAlgorithm::Ed25519)
+    }
+
+    /// An SLH-DSA key, the post-quantum kind a rotation may bring.
+    pub fn post_quantum() -> TestKey {
+        TestKey::of(minisign::KeyAlgorithm::SlhDsa)
+    }
+
+    fn of(algorithm: minisign::KeyAlgorithm) -> TestKey {
+        let pair = minisign::KeyPair::generate_unencrypted_keypair(algorithm).expect("keypair");
         let text = pair.pk.to_box().expect("public key box").into_string();
         TestKey {
             line: STANDARD.encode(text),
